@@ -1,6 +1,6 @@
 use crate::http_client::https_get_with_system_proxy;
 use crate::models::{DataSourceBadge, ProviderKind, ProviderSnapshot, QuotaWindow};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -11,6 +11,12 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct CodexState {
     backoff_until: Option<Instant>,
     backoff_level: u32,
+    /// Last seen newest session jsonl signature (path, file_size, mtime) for zero-cost change detection
+    last_jsonl_sig: Option<(PathBuf, u64, SystemTime)>,
+    /// Timestamp of the latest rate_limits event parsed from local jsonl
+    last_jsonl_event_unix: Option<i64>,
+    /// Timestamp of the latest live wham/usage calibration
+    last_live_unix: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +51,7 @@ struct WhamWindow {
 
 #[derive(Deserialize)]
 struct SessionEventLine {
+    timestamp: Option<String>,
     #[serde(rename = "type")]
     event_type: Option<String>,
     payload: Option<SessionPayload>,
@@ -159,7 +166,7 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -173,16 +180,17 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
             .map(|e| e.eq_ignore_ascii_case("jsonl"))
             .unwrap_or(false)
         {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push((path, mtime));
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                out.push((path, meta.len(), mtime));
+            }
         }
     }
 }
 
-fn parse_session_rate_limits_from_text(text: &str) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+fn parse_session_rate_limits_from_text(
+    text: &str,
+) -> Option<(Option<String>, Vec<QuotaWindow>, Option<i64>)> {
     for line in text.lines().rev() {
         if !line.contains("\"token_count\"") || !line.contains("\"rate_limits\"") {
             continue;
@@ -233,31 +241,43 @@ fn parse_session_rate_limits_from_text(text: &str) -> Option<(Option<String>, Ve
             }
         }
         if !windows.is_empty() {
-            return Some((capitalize_plan(rl.plan_type), windows));
+            let evt_ts = evt
+                .timestamp
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp());
+            return Some((capitalize_plan(rl.plan_type), windows, evt_ts));
         }
     }
     None
 }
 
-fn read_local_session_fallback() -> Option<(Option<String>, Vec<QuotaWindow>, Option<i64>)> {
-    let sessions_dir = user_profile_dir()?.join(".codex").join("sessions");
+fn find_newest_session_files() -> Vec<(PathBuf, u64, SystemTime)> {
+    let Some(sessions_dir) = user_profile_dir().map(|p| p.join(".codex").join("sessions")) else {
+        return Vec::new();
+    };
     if !sessions_dir.exists() {
-        return None;
+        return Vec::new();
     }
     let mut files = Vec::new();
     collect_jsonl_files(&sessions_dir, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by(|a, b| b.2.cmp(&a.2));
+    files
+}
 
-    for (path, mtime) in files.into_iter().take(15) {
-        // Try fast 512KB tail first, then 2MB if needed
+fn read_local_session_fallback() -> Option<(Option<String>, Vec<QuotaWindow>, Option<i64>, (PathBuf, u64, SystemTime))> {
+    let files = find_newest_session_files();
+    for (path, len, mtime) in files.into_iter().take(15) {
         for max_bytes in [512 * 1024u64, 2 * 1024 * 1024u64] {
             if let Some(tail) = read_tail_utf8(&path, max_bytes) {
-                if let Some((plan, windows)) = parse_session_rate_limits_from_text(&tail) {
-                    let ts = mtime
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs() as i64);
-                    return Some((plan, windows, ts));
+                if let Some((plan, windows, evt_ts)) = parse_session_rate_limits_from_text(&tail) {
+                    let ts = evt_ts.or_else(|| {
+                        mtime
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_secs() as i64)
+                    });
+                    return Some((plan, windows, ts, (path, len, mtime)));
                 }
             }
         }
@@ -272,6 +292,53 @@ fn pick_pill_percent(windows: &[QuotaWindow]) -> Option<f32> {
         .find(|w| w.id == "codex-primary" || w.short_label == "5h")
         .or_else(|| windows.first())
         .map(|w| w.used_percent)
+}
+
+/// Ultra-lightweight local log watcher: called every ~2s while Codex is running.
+/// Returns `Some(snapshot)` ONLY when the newest local session `.jsonl` actually grew/changed
+/// with a fresher `rate_limits` event (zero network calls, zero 429 risk, real-time during tasks!).
+pub fn poll_codex_local_delta(
+    state: &mut CodexState,
+    running: bool,
+    enabled: bool,
+) -> Option<ProviderSnapshot> {
+    if !running || !enabled {
+        return None;
+    }
+    let files = find_newest_session_files();
+    let newest = files.first()?;
+    if state.last_jsonl_sig.as_ref() == Some(newest) {
+        return None;
+    }
+
+    // File grew or a newer session file appeared -> parse tail immediately
+    let (path, len, mtime) = newest.clone();
+    state.last_jsonl_sig = Some((path.clone(), len, mtime));
+
+    let tail = read_tail_utf8(&path, 512 * 1024)?;
+    let (plan, windows, evt_ts) = parse_session_rate_limits_from_text(&tail)?;
+    let ts = evt_ts.unwrap_or_else(|| Utc::now().timestamp());
+
+    // Only supersede live API calibration if this local session event is genuinely newer
+    if let Some(live_ts) = state.last_live_unix {
+        if ts < live_ts {
+            return None;
+        }
+    }
+    if state.last_jsonl_event_unix == Some(ts) {
+        return None;
+    }
+    state.last_jsonl_event_unix = Some(ts);
+
+    let mut snap = ProviderSnapshot::idle(ProviderKind::Codex, enabled);
+    snap.running = true;
+    snap.plan_badge = plan;
+    snap.pill_percent = pick_pill_percent(&windows);
+    snap.windows = windows;
+    snap.source = DataSourceBadge::LocalLogRealtime;
+    snap.updated_at_unix = Some(Utc::now().timestamp());
+    snap.status_note = Some("任务会话实时同步 · 零网络限流风险".to_string());
+    Some(snap)
 }
 
 pub fn fetch_codex(state: &mut CodexState, running: bool, enabled: bool) -> ProviderSnapshot {
@@ -316,13 +383,19 @@ pub fn fetch_codex(state: &mut CodexState, running: bool, enabled: bool) -> Prov
                             Ok(resp) if resp.status_code == 200 => {
                                 match parse_wham_response(&resp.body) {
                                     Ok((plan, windows)) => {
+                                        let now_unix = Utc::now().timestamp();
                                         state.backoff_level = 0;
                                         state.backoff_until = None;
+                                        state.last_live_unix = Some(now_unix);
+                                        // Snapshot current newest jsonl signature so only *future* writes override
+                                        if let Some(newest) = find_newest_session_files().into_iter().next() {
+                                            state.last_jsonl_sig = Some(newest);
+                                        }
                                         snap.plan_badge = plan;
                                         snap.pill_percent = pick_pill_percent(&windows);
                                         snap.windows = windows;
                                         snap.source = DataSourceBadge::LiveApi;
-                                        snap.updated_at_unix = Some(Utc::now().timestamp());
+                                        snap.updated_at_unix = Some(now_unix);
                                         return snap;
                                     }
                                     Err(_) => {
@@ -361,7 +434,9 @@ pub fn fetch_codex(state: &mut CodexState, running: bool, enabled: bool) -> Prov
     }
 
     // Automatic local fallback from ~/.codex/sessions/**/*.jsonl
-    if let Some((plan, windows, mtime_unix)) = read_local_session_fallback() {
+    if let Some((plan, windows, mtime_unix, sig)) = read_local_session_fallback() {
+        state.last_jsonl_sig = Some(sig);
+        state.last_jsonl_event_unix = mtime_unix;
         snap.plan_badge = plan;
         snap.pill_percent = pick_pill_percent(&windows);
         snap.windows = windows;
@@ -392,16 +467,16 @@ mod tests {
         let (plan, windows) = parse_wham_response(sample).unwrap();
         assert_eq!(plan.as_deref(), Some("Plus"));
         assert_eq!(windows.len(), 2);
-        // Plan B prioritizes 5h primary window (13%) over 7d secondary (74%)
         assert_eq!(pick_pill_percent(&windows), Some(13.0));
     }
 
     #[test]
     fn test_parse_jsonl_fallback() {
-        let line = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12.0,"window_minutes":300,"resets_at":1796066106},"secondary":{"used_percent":74.0,"window_minutes":10080,"resets_at":1796097212},"plan_type":"plus"}}}"#;
-        let (plan, windows) = parse_session_rate_limits_from_text(line).unwrap();
+        let line = r#"{"timestamp":"2026-11-30T14:25:10.087Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12.0,"window_minutes":300,"resets_at":1796066106},"secondary":{"used_percent":74.0,"window_minutes":10080,"resets_at":1796097212},"plan_type":"plus"}}}"#;
+        let (plan, windows, ts) = parse_session_rate_limits_from_text(line).unwrap();
         assert_eq!(plan.as_deref(), Some("Plus"));
         assert_eq!(windows.len(), 2);
+        assert!(ts.is_some());
         assert_eq!(pick_pill_percent(&windows), Some(12.0));
     }
 }

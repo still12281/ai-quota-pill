@@ -51,9 +51,9 @@ impl Default for AppConfig {
             enable_antigravity: true,
             enable_claude: true,
             hide_on_fullscreen: true,
-            codex_refresh_secs: 240,
-            antigravity_refresh_secs: 30,
-            claude_refresh_secs: 15,
+            codex_refresh_secs: 180,
+            antigravity_refresh_secs: 6,
+            claude_refresh_secs: 5,
         }
     }
 }

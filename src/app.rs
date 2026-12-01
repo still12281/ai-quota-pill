@@ -8,12 +8,13 @@ use crate::island::{
 };
 use crate::models::AppSnapshot;
 use crate::providers::{spawn_poller, SharedPollerState};
-use crate::renderer::{compute_layout, compute_pill_width_dp, LayoutGeometry, PillRenderer, PILL_HEIGHT_DP};
+use crate::renderer::{
+    compute_layout, compute_pill_width_dp, CardAction, LayoutGeometry, PillRenderer, PILL_HEIGHT_DP,
+};
 use crate::tray::{
     show_context_menu, TrayIcon, CMD_DOCK_FREE, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_EXIT,
     CMD_HIDDEN_FALLBACK, CMD_HIDDEN_FOLLOW, CMD_REFRESH_NOW, CMD_TOGGLE_ANTIGRAVITY,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_CLAUDE, CMD_TOGGLE_CODEX, CMD_TOGGLE_FULLSCREEN,
-    WM_TRAY_ICON,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_CLAUDE, CMD_TOGGLE_CODEX, CMD_TOGGLE_FULLSCREEN, WM_TRAY_ICON,
 };
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -63,6 +64,8 @@ struct AppState {
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
     want_expanded: bool,
+    hovered_action: Option<CardAction>,
+    last_card_clock_repaint: Instant,
 
     // Drag state
     dragging: bool,
@@ -108,6 +111,7 @@ impl AppState {
             self.expand_t = 0.0;
             self.want_expanded = false;
             self.hover_raw = false;
+            self.hovered_action = None;
         }
     }
 
@@ -132,6 +136,45 @@ impl AppState {
         let x = center_x + (140.0 * scale).round() as i32;
         let y = work.top + (10.0 * scale).round() as i32;
         clamp_to_virtual_screen(x, y, pill_w_px, (PILL_HEIGHT_DP * scale).round() as i32)
+    }
+
+    /// Magnetic snap-back: when user drags the pill close to Windhawk Dynamic Island's left/right edge
+    /// and releases, automatically re-dock to that side.
+    fn try_magnetic_redock(&mut self) -> bool {
+        let Some(island) = find_dynamic_island() else {
+            return false;
+        };
+        let irc = island.rect;
+        let scale = get_dpi_scale_for_point((irc.left + irc.right) / 2, irc.top);
+        let pill_w_px = self
+            .last_geom
+            .map(|g| g.pill_local_px.right - g.pill_local_px.left)
+            .unwrap_or((compute_pill_width_dp(&self.snapshot) * scale).round() as i32);
+
+        let pill_left = self.cur_pill_x.round() as i32;
+        let pill_right = pill_left + pill_w_px;
+        let pill_top = self.cur_pill_y.round() as i32;
+
+        let snap_x = (48.0 * scale).round() as i32;
+        let snap_y = (56.0 * scale).round() as i32;
+        if (pill_top - irc.top).abs() > snap_y {
+            return false;
+        }
+
+        let dist_left = (pill_right - irc.left).abs();
+        let dist_right = (pill_left - irc.right).abs();
+
+        if dist_left <= snap_x && dist_left <= dist_right {
+            self.cfg.dock_mode = DockMode::IslandLeft;
+            let _ = self.cfg.save();
+            return true;
+        }
+        if dist_right <= snap_x {
+            self.cfg.dock_mode = DockMode::IslandRight;
+            let _ = self.cfg.save();
+            return true;
+        }
+        false
     }
 
     fn tick(&mut self) {
@@ -213,8 +256,6 @@ impl AppState {
                         pill_h_px = (PILL_HEIGHT_DP * scale).round() as i32;
 
                         let island_h = irc.bottom - irc.top;
-                        // Remember collapsed island height (~32..56px) so when the island expands downwards,
-                        // our quota pill stays vertically aligned with the top bar instead of dropping down.
                         if island_h > 16 && island_h <= (62.0 * scale).round() as i32 {
                             self.collapsed_island_ref_h = island_h;
                         }
@@ -233,8 +274,10 @@ impl AppState {
                         target_y = irc.top + (ref_h - pill_h_px) / 2;
 
                         let work = get_monitor_work_area_for_point(island_cx, island_top);
-                        target_x = target_x.clamp(work.left + 4, (work.right - pill_w_px - 4).max(work.left));
-                        target_y = target_y.clamp(work.top + 2, (work.bottom - pill_h_px - 4).max(work.top));
+                        target_x = target_x
+                            .clamp(work.left + 4, (work.right - pill_w_px - 4).max(work.left));
+                        target_y = target_y
+                            .clamp(work.top + 2, (work.bottom - pill_h_px - 4).max(work.top));
                     } else {
                         match self.cfg.island_hidden_behavior {
                             IslandHiddenBehavior::FollowHide => {
@@ -258,7 +301,7 @@ impl AppState {
             }
         }
 
-        // 4. Smooth exponential interpolation for buttery high-refresh-rate docking avoidance
+        // 4. Smooth exponential interpolation for buttery high-refresh docking avoidance
         let mut animating_pos = false;
         if !self.pos_initialized || self.dragging {
             self.cur_pill_x = target_x as f32;
@@ -283,9 +326,10 @@ impl AppState {
             }
         }
 
-        // 5. Hover hit-test via global cursor position (keeps hover alive across the 6px pill->card gap)
+        // 5. Hover hit-test & interactive footer button hover state
         let mut cursor = POINT::default();
         let cursor_ok = unsafe { GetCursorPos(&mut cursor).is_ok() };
+        let mut new_hovered_action = None;
         let inside = if !self.dragging && cursor_ok && self.visible {
             if let Some(ref g) = self.last_geom {
                 let lx = cursor.x - self.last_win_x;
@@ -299,6 +343,9 @@ impl AppState {
                     && lx <= g.card_local_px.right + 2
                     && ly >= g.pill_local_px.bottom - 2
                     && ly <= g.card_local_px.bottom + 4;
+                if in_card && self.expand_t > 0.75 {
+                    new_hovered_action = g.actions_local_px.hit_test(lx, ly);
+                }
                 in_pill || in_card
             } else {
                 false
@@ -306,6 +353,11 @@ impl AppState {
         } else {
             false
         };
+
+        if new_hovered_action != self.hovered_action {
+            self.hovered_action = new_hovered_action;
+            self.dirty = true;
+        }
 
         if inside != self.hover_raw {
             self.hover_raw = inside;
@@ -319,6 +371,7 @@ impl AppState {
             }
         }
 
+        let prev_want_expanded = self.want_expanded;
         if self.dragging {
             self.want_expanded = false;
         } else if self.hover_raw {
@@ -333,7 +386,19 @@ impl AppState {
             }
         }
 
-        // Smooth expand/collapse animation (cubic-like exponential ease)
+        // Trigger instant local/loopback refresh when the card opens so numbers are always fresh
+        if self.want_expanded && !prev_want_expanded {
+            self.shared.trigger_fast_local_refresh();
+            self.last_card_clock_repaint = now;
+        }
+
+        // While card is open, repaint once per second to keep "X秒前刷新" and countdown live
+        if self.expand_t > 0.5 && now.duration_since(self.last_card_clock_repaint).as_millis() >= 1000
+        {
+            self.last_card_clock_repaint = now;
+            self.dirty = true;
+        }
+
         let target_expand = if self.want_expanded { 1.0 } else { 0.0 };
         let mut animating_expand = false;
         let ediff = target_expand - self.expand_t;
@@ -347,7 +412,7 @@ impl AppState {
             self.dirty = true;
         }
 
-        // 6. Decide whether expanded card aligns to left or right edge of pill so it never clips off-screen
+        // 6. Compute geometry and keep card within monitor bounds
         let pill_x_px = self.cur_pill_x.round() as i32;
         let pill_y_px = self.cur_pill_y.round() as i32;
         let work = get_monitor_work_area_for_point(pill_x_px + pill_w_px / 2, pill_y_px);
@@ -392,9 +457,9 @@ impl AppState {
                 self.cfg.dock_mode,
                 self.expand_t,
                 self.hover_raw || self.expand_t > 0.05,
+                self.hovered_action,
             );
 
-            // Ensure overlay stays topmost, then place Acrylic backdrops directly behind it
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -435,14 +500,14 @@ impl AppState {
             self.dirty = false;
         }
 
-        // 7. Adaptive timer pacing for near-zero idle CPU & 120Hz smooth animation
+        // 7. Adaptive timer pacing
         let hover_pending = self.hover_enter_at.is_some() || self.hover_leave_at.is_some();
         let next_ms = if animating_pos || animating_expand || self.dragging {
-            8 // ~120Hz high-refresh smooth motion
+            8
         } else if self.hover_raw || hover_pending {
             24
         } else if tracking_island {
-            33 // ~30Hz ultra-light island width tracking
+            33
         } else if self.cfg.dock_mode != DockMode::Free {
             120
         } else {
@@ -555,15 +620,50 @@ unsafe extern "system" fn overlay_wnd_proc(
                     if let Some(ref mut app) = *guard {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        app.dragging = true;
-                        app.drag_moved = false;
-                        app.want_expanded = false;
-                        app.drag_start_cursor = pt;
-                        app.drag_start_pill = POINT {
-                            x: app.cur_pill_x.round() as i32,
-                            y: app.cur_pill_y.round() as i32,
-                        };
-                        SetCapture(hwnd);
+                        let lx = pt.x - app.last_win_x;
+                        let ly = pt.y - app.last_win_y;
+
+                        // Check interactive card footer buttons first
+                        if app.expand_t > 0.75 {
+                            if let Some(ref g) = app.last_geom {
+                                if let Some(action) = g.actions_local_px.hit_test(lx, ly) {
+                                    match action {
+                                        CardAction::DockLeft => {
+                                            app.handle_command(CMD_DOCK_LEFT);
+                                        }
+                                        CardAction::DockRight => {
+                                            app.handle_command(CMD_DOCK_RIGHT);
+                                        }
+                                        CardAction::RefreshNow => {
+                                            app.handle_command(CMD_REFRESH_NOW);
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Only begin dragging from the top pill area
+                        let on_pill = app
+                            .last_geom
+                            .map(|g| {
+                                lx >= g.pill_local_px.left
+                                    && lx <= g.pill_local_px.right
+                                    && ly >= g.pill_local_px.top
+                                    && ly <= g.pill_local_px.bottom
+                            })
+                            .unwrap_or(true);
+                        if on_pill {
+                            app.dragging = true;
+                            app.drag_moved = false;
+                            app.want_expanded = false;
+                            app.drag_start_cursor = pt;
+                            app.drag_start_pill = POINT {
+                                x: app.cur_pill_x.round() as i32,
+                                y: app.cur_pill_y.round() as i32,
+                            };
+                            SetCapture(hwnd);
+                        }
                     }
                 }
             });
@@ -605,7 +705,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     app.tick();
                                 }
                             }
-                        } else if !app.hover_raw {
+                        } else {
                             app.tick();
                         }
                     }
@@ -622,9 +722,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                             should_release = true;
                             app.dragging = false;
                             if app.drag_moved {
-                                app.cfg.free_x = Some(app.cur_pill_x.round() as i32);
-                                app.cfg.free_y = Some(app.cur_pill_y.round() as i32);
-                                let _ = app.cfg.save();
+                                // Magnetic snap-back if dropped near Windhawk Dynamic Island edge
+                                if !app.try_magnetic_redock() {
+                                    app.cfg.free_x = Some(app.cur_pill_x.round() as i32);
+                                    app.cfg.free_y = Some(app.cur_pill_y.round() as i32);
+                                    let _ = app.cfg.save();
+                                }
                             }
                             app.dirty = true;
                             app.tick();
@@ -752,6 +855,8 @@ pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
             hover_enter_at: None,
             hover_leave_at: None,
             want_expanded: false,
+            hovered_action: None,
+            last_card_clock_repaint: Instant::now(),
             dragging: false,
             drag_moved: false,
             drag_start_cursor: POINT::default(),
@@ -784,7 +889,6 @@ pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
             }
         });
 
-        // Optional automated smoke test exit timer
         if let Some(ms) = smoke_test_ms {
             let shared_stop = shared.clone();
             std::thread::spawn(move || {

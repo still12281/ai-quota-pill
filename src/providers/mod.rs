@@ -15,6 +15,8 @@ pub struct SharedPollerState {
     pub snapshot: Mutex<AppSnapshot>,
     pub config: Mutex<AppConfig>,
     pub force_refresh: AtomicBool,
+    /// Lightweight refresh for loopback/local-only sources (e.g., on hover open) without hitting Codex rate limits
+    pub fast_local_refresh: AtomicBool,
     pub stop: AtomicBool,
 }
 
@@ -25,12 +27,17 @@ impl SharedPollerState {
             snapshot: Mutex::new(snap),
             config: Mutex::new(cfg),
             force_refresh: AtomicBool::new(true),
+            fast_local_refresh: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
     }
 
     pub fn trigger_refresh(&self) {
         self.force_refresh.store(true, Ordering::SeqCst);
+    }
+
+    pub fn trigger_fast_local_refresh(&self) {
+        self.fast_local_refresh.store(true, Ordering::SeqCst);
     }
 
     pub fn update_config(&self, cfg: AppConfig) {
@@ -51,13 +58,18 @@ impl SharedPollerState {
 pub fn run_one_shot_probe(cfg: &AppConfig) -> AppSnapshot {
     let procs = scan_processes();
     let mut codex_state = codex::CodexState::default();
-    let codex_snap = codex::fetch_codex(&mut codex_state, procs.ai.codex, cfg.enable_codex);
-    let agy_snap = antigravity::fetch_antigravity(
+    let mut codex_snap = codex::fetch_codex(&mut codex_state, procs.ai.codex, cfg.enable_codex);
+    codex_snap.exe_path = procs.exe_paths.codex;
+
+    let mut agy_snap = antigravity::fetch_antigravity(
         &procs.pids,
         procs.ai.antigravity,
         cfg.enable_antigravity,
     );
-    let claude_snap = claude::fetch_claude(procs.ai.claude, cfg.enable_claude);
+    agy_snap.exe_path = procs.exe_paths.antigravity;
+
+    let mut claude_snap = claude::fetch_claude(procs.ai.claude, cfg.enable_claude);
+    claude_snap.exe_path = procs.exe_paths.claude;
 
     AppSnapshot {
         providers: [codex_snap, agy_snap, claude_snap],
@@ -83,36 +95,57 @@ pub fn spawn_poller(
                 .map(|g| g.clone())
                 .unwrap_or_default();
             let forced = shared.force_refresh.swap(false, Ordering::SeqCst);
+            let fast_local = shared.fast_local_refresh.swap(false, Ordering::SeqCst);
             let now = Instant::now();
             let procs = scan_processes();
 
             let mut current = shared.latest_snapshot();
             let mut changed = false;
 
-            // Codex
-            let codex_due = forced
+            // Codex: dual-channel (periodic live API calibration + real-time 2s local session jsonl delta)
+            let codex_live_due = forced
                 || (procs.ai.codex && !prev_procs.codex)
                 || last_codex_fetch
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(cfg.codex_refresh_secs.max(60)))
+                    .map(|t| {
+                        now.duration_since(t) >= Duration::from_secs(cfg.codex_refresh_secs.max(60))
+                    })
                     .unwrap_or(true);
+
             if !procs.ai.codex || !cfg.enable_codex {
                 if current.providers[0].running || current.providers[0].enabled != cfg.enable_codex {
                     current.providers[0] =
                         ProviderSnapshot::idle(crate::models::ProviderKind::Codex, cfg.enable_codex);
                     changed = true;
                 }
-            } else if codex_due {
-                current.providers[0] =
-                    codex::fetch_codex(&mut codex_state, true, cfg.enable_codex);
+            } else if codex_live_due {
+                let mut s = codex::fetch_codex(&mut codex_state, true, cfg.enable_codex);
+                s.exe_path = procs.exe_paths.codex.clone();
+                current.providers[0] = s;
                 last_codex_fetch = Some(now);
+                changed = true;
+            } else if let Some(mut delta) =
+                codex::poll_codex_local_delta(&mut codex_state, true, cfg.enable_codex)
+            {
+                delta.exe_path = procs.exe_paths.codex.clone();
+                current.providers[0] = delta;
+                changed = true;
+            } else if current.providers[0].exe_path.is_none() && procs.exe_paths.codex.is_some() {
+                current.providers[0].exe_path = procs.exe_paths.codex.clone();
                 changed = true;
             }
 
-            // Antigravity
+            // Antigravity: strict 127.0.0.1 loopback, near-realtime (default 6s + instant on hover)
             let agy_due = forced
                 || (procs.ai.antigravity && !prev_procs.antigravity)
+                || (fast_local
+                    && last_agy_fetch
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(3))
+                        .unwrap_or(true))
                 || last_agy_fetch
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(cfg.antigravity_refresh_secs.max(10)))
+                    .map(|t| {
+                        now.duration_since(t)
+                            >= Duration::from_secs(cfg.antigravity_refresh_secs.max(4))
+                    })
                     .unwrap_or(true);
             if !procs.ai.antigravity || !cfg.enable_antigravity {
                 if current.providers[1].running
@@ -125,17 +158,22 @@ pub fn spawn_poller(
                     changed = true;
                 }
             } else if agy_due {
-                current.providers[1] =
+                let mut s =
                     antigravity::fetch_antigravity(&procs.pids, true, cfg.enable_antigravity);
+                s.exe_path = procs.exe_paths.antigravity.clone();
+                current.providers[1] = s;
                 last_agy_fetch = Some(now);
                 changed = true;
             }
 
-            // Claude (strictly local read-only)
+            // Claude: strictly local read-only (default 5s + instant on hover)
             let claude_due = forced
+                || fast_local
                 || (procs.ai.claude && !prev_procs.claude)
                 || last_claude_fetch
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(cfg.claude_refresh_secs.max(5)))
+                    .map(|t| {
+                        now.duration_since(t) >= Duration::from_secs(cfg.claude_refresh_secs.max(4))
+                    })
                     .unwrap_or(true);
             if !procs.ai.claude || !cfg.enable_claude {
                 if current.providers[2].running
@@ -148,7 +186,9 @@ pub fn spawn_poller(
                     changed = true;
                 }
             } else if claude_due {
-                current.providers[2] = claude::fetch_claude(true, cfg.enable_claude);
+                let mut s = claude::fetch_claude(true, cfg.enable_claude);
+                s.exe_path = procs.exe_paths.claude.clone();
+                current.providers[2] = s;
                 last_claude_fetch = Some(now);
                 changed = true;
             }
@@ -163,14 +203,15 @@ pub fn spawn_poller(
                 on_updated();
             }
 
-            // Sleep 3s in 250ms slices so exit or manual refresh wakes promptly
-            for _ in 0..12 {
+            // Sleep 2s in 200ms slices so exit, hover refresh, or manual refresh wakes promptly
+            for _ in 0..10 {
                 if shared.stop.load(Ordering::Relaxed)
                     || shared.force_refresh.load(Ordering::Relaxed)
+                    || shared.fast_local_refresh.load(Ordering::Relaxed)
                 {
                     break;
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(200));
             }
         }
     })

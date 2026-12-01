@@ -4,6 +4,7 @@ mod app;
 mod backdrop;
 mod config;
 mod http_client;
+mod icons;
 mod island;
 mod models;
 mod process;
@@ -12,7 +13,8 @@ mod renderer;
 mod tray;
 
 use crate::config::AppConfig;
-use crate::models::{format_countdown, format_updated_time};
+use crate::icons::load_native_brand_icon;
+use crate::models::{format_countdown, format_relative_age, format_updated_time};
 use chrono::Utc;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -51,13 +53,18 @@ fn run_cli_probe() {
     let snap = providers::run_one_shot_probe(&cfg);
     let now = Utc::now().timestamp();
     for p in &snap.providers {
+        let icon_status = match load_native_brand_icon(p.kind, p.exe_path.as_deref()) {
+            Some(ico) => format!("native({}x{})", ico.width, ico.height),
+            None => "vector-fallback".to_string(),
+        };
         println!(
-            "\n[{}] enabled={} running={} source={} pill={}",
+            "\n[{}] enabled={} running={} source={} pill={} icon={}",
             p.kind.display_name(),
             p.enabled,
             p.running,
             p.source.label(),
-            p.pill_display_text()
+            p.pill_display_text(),
+            icon_status
         );
         if let Some(ref plan) = p.plan_badge {
             println!("  plan: {}", plan);
@@ -76,7 +83,11 @@ fn run_cli_probe() {
         if let Some(ref note) = p.status_note {
             println!("  note: {}", note);
         }
-        println!("  updated: {}", format_updated_time(p.updated_at_unix));
+        println!(
+            "  updated: {} ({})",
+            format_updated_time(p.updated_at_unix),
+            format_relative_age(p.updated_at_unix, now)
+        );
     }
 }
 

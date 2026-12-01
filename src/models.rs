@@ -1,4 +1,5 @@
 use chrono::{DateTime, Local, Utc};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
@@ -18,12 +19,12 @@ impl ProviderKind {
 
     pub fn brand_rgb(self) -> (f32, f32, f32) {
         match self {
-            // OpenAI / Codex emerald-teal
-            ProviderKind::Codex => (0.16, 0.80, 0.62),
-            // Antigravity / Gemini luminous sky-indigo
+            // OpenAI / Codex crisp light emerald-white
+            ProviderKind::Codex => (0.94, 0.96, 0.98),
+            // Antigravity luminous sky-indigo
             ProviderKind::Antigravity => (0.38, 0.67, 1.00),
-            // Claude warm terracotta coral
-            ProviderKind::Claude => (0.87, 0.50, 0.34),
+            // Anthropic Claude official warm terracotta (#D97757)
+            ProviderKind::Claude => (0.851, 0.467, 0.341),
         }
     }
 }
@@ -31,6 +32,7 @@ impl ProviderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSourceBadge {
     LiveApi,
+    LocalLogRealtime,
     LocalLoopback,
     LocalFallback,
     LocalReadOnly,
@@ -41,6 +43,7 @@ impl DataSourceBadge {
     pub fn label(self) -> &'static str {
         match self {
             DataSourceBadge::LiveApi => "实时接口",
+            DataSourceBadge::LocalLogRealtime => "本地日志实时",
             DataSourceBadge::LocalLoopback => "本机回环",
             DataSourceBadge::LocalFallback => "离线日志兜底",
             DataSourceBadge::LocalReadOnly => "纯本地只读 · 零外连",
@@ -66,6 +69,7 @@ pub struct ProviderSnapshot {
     pub kind: ProviderKind,
     pub running: bool,
     pub enabled: bool,
+    pub exe_path: Option<PathBuf>,
     pub plan_badge: Option<String>,
     /// Primary compact percentage shown on the collapsed pill (Plan B: prioritize 5h window)
     pub pill_percent: Option<f32>,
@@ -84,6 +88,7 @@ impl ProviderSnapshot {
             kind,
             running: false,
             enabled,
+            exe_path: None,
             plan_badge: None,
             pill_percent: None,
             pill_text_override: None,
@@ -157,6 +162,22 @@ pub fn format_countdown(resets_at_unix: Option<i64>, now_unix: i64) -> String {
     }
 }
 
+pub fn format_relative_age(updated_at_unix: Option<i64>, now_unix: i64) -> String {
+    let Some(ts) = updated_at_unix else {
+        return "尚未刷新".to_string();
+    };
+    let diff = (now_unix - ts).max(0);
+    if diff <= 4 {
+        "刚刚刷新".to_string()
+    } else if diff < 60 {
+        format!("{}秒前刷新", diff)
+    } else if diff < 3600 {
+        format!("{}分钟前刷新", diff / 60)
+    } else {
+        format!("{}小时前刷新", diff / 3600)
+    }
+}
+
 pub fn format_updated_time(updated_at_unix: Option<i64>) -> String {
     let Some(ts) = updated_at_unix else {
         return "未更新".to_string();
@@ -210,6 +231,15 @@ mod tests {
             format_countdown(Some(now + 2 * 86400 + 5 * 3600), now),
             "2天5小时 后重置"
         );
+    }
+
+    #[test]
+    fn test_format_relative_age() {
+        let now = 1_700_000_000;
+        assert_eq!(format_relative_age(Some(now - 2), now), "刚刚刷新");
+        assert_eq!(format_relative_age(Some(now - 25), now), "25秒前刷新");
+        assert_eq!(format_relative_age(Some(now - 185), now), "3分钟前刷新");
+        assert_eq!(format_relative_age(Some(now - 7200), now), "2小时前刷新");
     }
 
     #[test]

@@ -1,20 +1,24 @@
 use crate::config::DockMode;
+use crate::icons::{load_native_brand_icon, DecodedIcon};
 use crate::models::{
-    format_countdown, format_updated_time, usage_color_rgb, AppSnapshot, ProviderKind,
+    format_countdown, format_relative_age, usage_color_rgb, AppSnapshot, ProviderKind,
     ProviderSnapshot,
 };
 use chrono::Utc;
 use std::f32::consts::PI;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -26,8 +30,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -40,8 +43,37 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 pub const PILL_HEIGHT_DP: f32 = 36.0;
 pub const PILL_RADIUS_DP: f32 = 18.0;
 pub const CARD_GAP_DP: f32 = 6.0;
-pub const CARD_WIDTH_DP: f32 = 304.0;
+pub const CARD_WIDTH_DP: f32 = 314.0;
 pub const CARD_RADIUS_DP: f32 = 14.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardAction {
+    DockLeft,
+    DockRight,
+    RefreshNow,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CardActionRects {
+    pub dock_left: RECT,
+    pub dock_right: RECT,
+    pub refresh: RECT,
+}
+
+impl CardActionRects {
+    pub fn hit_test(&self, lx: i32, ly: i32) -> Option<CardAction> {
+        let contains = |r: &RECT| lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom;
+        if contains(&self.dock_left) {
+            Some(CardAction::DockLeft)
+        } else if contains(&self.dock_right) {
+            Some(CardAction::DockRight)
+        } else if contains(&self.refresh) {
+            Some(CardAction::RefreshNow)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LayoutGeometry {
@@ -54,6 +86,8 @@ pub struct LayoutGeometry {
     /// Card rect in window-local physical pixels (valid when expand_t > 0.01)
     pub card_local_px: RECT,
     pub card_radius_px: i32,
+    /// Interactive footer action buttons inside the expanded card
+    pub actions_local_px: CardActionRects,
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -64,11 +98,19 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+fn provider_idx(kind: ProviderKind) -> usize {
+    match kind {
+        ProviderKind::Codex => 0,
+        ProviderKind::Antigravity => 1,
+        ProviderKind::Claude => 2,
+    }
+}
+
 fn estimate_item_width_dp(p: &ProviderSnapshot) -> f32 {
     let text = p.pill_display_text();
-    // Icon (14) + gap (6) + text + gap (6) + ring (14) + side padding (18)
+    // Icon (15) + gap (6) + text + gap (6) + ring (14) + side padding (16)
     let text_w = (text.chars().count() as f32 * 7.6).max(24.0);
-    14.0 + 6.0 + text_w + 6.0 + 14.0 + 16.0
+    15.0 + 6.0 + text_w + 6.0 + 14.0 + 16.0
 }
 
 pub fn compute_pill_width_dp(snapshot: &AppSnapshot) -> f32 {
@@ -78,7 +120,7 @@ pub fn compute_pill_width_dp(snapshot: &AppSnapshot) -> f32 {
     }
     let items_sum: f32 = visible.iter().map(|p| estimate_item_width_dp(p)).sum();
     let dividers = (visible.len().saturating_sub(1) as f32) * 8.0;
-    (items_sum + dividers + 12.0).max(88.0)
+    (items_sum + dividers + 12.0).max(90.0)
 }
 
 pub fn compute_card_height_dp(snapshot: &AppSnapshot) -> f32 {
@@ -86,8 +128,8 @@ pub fn compute_card_height_dp(snapshot: &AppSnapshot) -> f32 {
     if visible.is_empty() {
         return 0.0;
     }
-    // Header (30) + bottom hint (20) + vertical padding (16)
-    let mut h = 30.0 + 20.0 + 14.0;
+    // Header (30) + footer action buttons (34) + vertical padding (16)
+    let mut h = 30.0 + 34.0 + 14.0;
     for (idx, p) in visible.iter().enumerate() {
         if idx > 0 {
             h += 8.0;
@@ -108,7 +150,7 @@ pub fn compute_card_height_dp(snapshot: &AppSnapshot) -> f32 {
         }
         h += sec_h + 6.0;
     }
-    h.min(540.0)
+    h.min(560.0)
 }
 
 pub fn compute_layout(
@@ -140,6 +182,7 @@ pub fn compute_layout(
             pill_radius_px: pill_r_px,
             card_local_px: RECT::default(),
             card_radius_px: 0,
+            actions_local_px: CardActionRects::default(),
         };
     }
 
@@ -162,6 +205,43 @@ pub fn compute_layout(
     } else {
         0
     };
+    let card_top = pill_h_px + card_gap_px;
+    let card_bottom = card_top + card_cur_h_px;
+
+    // Footer action buttons: 3 evenly spaced pills inside the card bottom strip
+    let mut actions = CardActionRects::default();
+    if t > 0.75 {
+        let pad_px = (12.0 * scale).round() as i32;
+        let gap_px = (6.0 * scale).round() as i32;
+        let btn_h = (22.0 * scale).round() as i32;
+        let btn_bottom = card_bottom - (9.0 * scale).round() as i32;
+        let btn_top = btn_bottom - btn_h;
+        let inner_w = card_w_px - pad_px * 2;
+        let btn_w = (inner_w - gap_px * 2) / 3;
+        let x0 = card_left + pad_px;
+        let x1 = x0 + btn_w + gap_px;
+        let x2 = x1 + btn_w + gap_px;
+        actions = CardActionRects {
+            dock_left: RECT {
+                left: x0,
+                top: btn_top,
+                right: x0 + btn_w,
+                bottom: btn_bottom,
+            },
+            dock_right: RECT {
+                left: x1,
+                top: btn_top,
+                right: x1 + btn_w,
+                bottom: btn_bottom,
+            },
+            refresh: RECT {
+                left: x2,
+                top: btn_top,
+                right: card_left + card_w_px - pad_px,
+                bottom: btn_bottom,
+            },
+        };
+    }
 
     LayoutGeometry {
         scale,
@@ -176,11 +256,12 @@ pub fn compute_layout(
         pill_radius_px: pill_r_px,
         card_local_px: RECT {
             left: card_left,
-            top: pill_h_px + card_gap_px,
+            top: card_top,
             right: card_left + card_w_px,
-            bottom: pill_h_px + card_gap_px + card_cur_h_px,
+            bottom: card_bottom,
         },
         card_radius_px: card_r_px,
+        actions_local_px: actions,
     }
 }
 
@@ -197,6 +278,10 @@ pub struct PillRenderer {
     fmt_small: IDWriteTextFormat,
     fmt_small_right: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
+    icon_bitmaps: [Option<ID2D1Bitmap>; 3],
+    icon_source_paths: [Option<PathBuf>; 3],
+    icon_attempted: [bool; 3],
     mem_dc: HDC,
     bitmap: HBITMAP,
     buf_w: i32,
@@ -311,6 +396,12 @@ impl PillRenderer {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             )?;
+            let fmt_btn = mk_fmt(
+                10.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
 
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.is_invalid() {
@@ -330,11 +421,59 @@ impl PillRenderer {
                 fmt_small,
                 fmt_small_right,
                 fmt_badge,
+                fmt_btn,
+                icon_bitmaps: [None, None, None],
+                icon_source_paths: [None, None, None],
+                icon_attempted: [false, false, false],
                 mem_dc,
                 bitmap: HBITMAP::default(),
                 buf_w: 0,
                 buf_h: 0,
             })
+        }
+    }
+
+    fn upload_decoded_icon(&self, decoded: &DecodedIcon) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            self.dc_target
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: decoded.width,
+                        height: decoded.height,
+                    },
+                    Some(decoded.pixels.as_ptr() as *const c_void),
+                    decoded.width * 4,
+                    &props,
+                )
+                .ok()
+        }
+    }
+
+    fn ensure_native_icons(&mut self, snapshot: &AppSnapshot) {
+        for p in &snapshot.providers {
+            if !p.running {
+                continue;
+            }
+            let idx = provider_idx(p.kind);
+            let path_changed =
+                p.exe_path.is_some() && self.icon_source_paths[idx] != p.exe_path;
+            if !self.icon_attempted[idx] || (self.icon_bitmaps[idx].is_none() && path_changed) {
+                self.icon_attempted[idx] = true;
+                self.icon_source_paths[idx] = p.exe_path.clone();
+                if let Some(decoded) =
+                    load_native_brand_icon(p.kind, p.exe_path.as_deref())
+                {
+                    self.icon_bitmaps[idx] = self.upload_decoded_icon(&decoded);
+                }
+            }
         }
     }
 
@@ -397,18 +536,39 @@ impl PillRenderer {
         }
     }
 
-    /// Draw crisp vector brand icons in Direct2D (no emoji font dependencies).
-    fn draw_brand_icon(&self, kind: ProviderKind, cx: f32, cy: f32, radius: f32, alpha: f32) {
-        let (r, g, b) = kind.brand_rgb();
-        let Some(brush) = self.brush(rgba(r, g, b, alpha)) else {
+    /// Draw official native bitmap icon when loaded from the installed binary,
+    /// with faithful brand vector fallbacks (including official Anthropic Claude 12-ray sunburst).
+    fn draw_brand_icon(&self, kind: ProviderKind, cx: f32, cy: f32, half: f32, alpha: f32) {
+        let idx = provider_idx(kind);
+        if let Some(ref bmp) = self.icon_bitmaps[idx] {
+            let dst = D2D_RECT_F {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            };
+            unsafe {
+                self.dc_target.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
             return;
-        };
+        }
+
+        // Precision vector fallbacks matching official brand silhouettes
         unsafe {
             match kind {
                 ProviderKind::Codex => {
-                    // OpenAI-inspired 6-petal interwoven knot
-                    let petal_r = radius * 0.44;
-                    let orbit_r = radius * 0.48;
+                    // Clean white OpenAI hexagon-knot fallback
+                    let Some(brush) = self.brush(rgba(0.97, 0.98, 1.0, alpha)) else {
+                        return;
+                    };
+                    let petal_r = half * 0.42;
+                    let orbit_r = half * 0.46;
                     for i in 0..6 {
                         let ang = (i as f32) * (PI / 3.0) - PI / 2.0;
                         let px = cx + orbit_r * ang.cos();
@@ -418,79 +578,79 @@ impl PillRenderer {
                             radiusX: petal_r,
                             radiusY: petal_r,
                         };
-                        self.dc_target.DrawEllipse(&ell, &brush, 1.35, None);
-                    }
-                    if let Some(core_brush) = self.brush(rgba(1.0, 1.0, 1.0, alpha * 0.9)) {
-                        let core = D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: radius * 0.16,
-                            radiusY: radius * 0.16,
-                        };
-                        self.dc_target.FillEllipse(&core, &core_brush);
+                        self.dc_target.DrawEllipse(&ell, &brush, 1.45, None);
                     }
                 }
                 ProviderKind::Antigravity => {
-                    // Gemini 4-point luminous star via quadratic Bezier path
+                    // Antigravity arched "A" wing silhouette fallback
                     if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
                         if let Ok(sink) = geom.Open() {
-                            let s = radius * 0.98;
-                            let k = radius * 0.16;
+                            let s = half * 0.92;
                             sink.BeginFigure(
-                                D2D_POINT_2F { x: cx, y: cy - s },
-                                windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_FILLED,
+                                D2D_POINT_2F { x: cx - s * 0.72, y: cy + s * 0.78 },
+                                D2D1_FIGURE_BEGIN_FILLED,
                             );
                             sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                                point1: D2D_POINT_2F { x: cx + k, y: cy - k },
-                                point2: D2D_POINT_2F { x: cx + s, y: cy },
+                                point1: D2D_POINT_2F { x: cx, y: cy - s * 1.15 },
+                                point2: D2D_POINT_2F { x: cx + s * 0.72, y: cy + s * 0.78 },
                             });
                             sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                                point1: D2D_POINT_2F { x: cx + k, y: cy + k },
-                                point2: D2D_POINT_2F { x: cx, y: cy + s },
-                            });
-                            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                                point1: D2D_POINT_2F { x: cx - k, y: cy + k },
-                                point2: D2D_POINT_2F { x: cx - s, y: cy },
-                            });
-                            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                                point1: D2D_POINT_2F { x: cx - k, y: cy - k },
-                                point2: D2D_POINT_2F { x: cx, y: cy - s },
+                                point1: D2D_POINT_2F { x: cx, y: cy - s * 0.12 },
+                                point2: D2D_POINT_2F { x: cx - s * 0.72, y: cy + s * 0.78 },
                             });
                             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                             let _ = sink.Close();
-                            self.dc_target.FillGeometry(&geom, &brush, None);
+                            if let Some(brush) = self.brush(rgba(0.32, 0.64, 1.0, alpha)) {
+                                self.dc_target.FillGeometry(&geom, &brush, None);
+                            }
                         }
                     }
                 }
                 ProviderKind::Claude => {
-                    // Claude-inspired warm 8-ray sunburst spark
-                    for i in 0..8 {
-                        let ang = (i as f32) * (PI / 4.0) + PI / 8.0;
-                        let r0 = radius * 0.24;
-                        let r1 = if i % 2 == 0 {
-                            radius * 0.96
-                        } else {
-                            radius * 0.72
-                        };
+                    // Official Anthropic Claude asymmetric 12-ray sunburst (#D97757)
+                    let Some(brush) = self.brush(rgba(0.851, 0.467, 0.341, alpha)) else {
+                        return;
+                    };
+                    // 12 characteristic ray angles (degrees) and relative lengths matching Claude's spark mark
+                    const RAYS: [(f32, f32); 12] = [
+                        (-92.0, 0.98),
+                        (-62.0, 0.80),
+                        (-34.0, 0.96),
+                        (-4.0, 0.78),
+                        (26.0, 0.95),
+                        (56.0, 0.82),
+                        (86.0, 0.98),
+                        (118.0, 0.79),
+                        (148.0, 0.94),
+                        (178.0, 0.80),
+                        (208.0, 0.96),
+                        (238.0, 0.81),
+                    ];
+                    let stroke_w = (half * 0.21).clamp(1.25, 2.2);
+                    for (deg, len_ratio) in RAYS {
+                        let rad = deg * PI / 180.0;
+                        let r0 = half * 0.18;
+                        let r1 = half * len_ratio;
                         self.dc_target.DrawLine(
                             D2D_POINT_2F {
-                                x: cx + r0 * ang.cos(),
-                                y: cy + r0 * ang.sin(),
+                                x: cx + r0 * rad.cos(),
+                                y: cy + r0 * rad.sin(),
                             },
                             D2D_POINT_2F {
-                                x: cx + r1 * ang.cos(),
-                                y: cy + r1 * ang.sin(),
+                                x: cx + r1 * rad.cos(),
+                                y: cy + r1 * rad.sin(),
                             },
                             &brush,
-                            1.6,
+                            stroke_w,
                             &self.round_stroke,
                         );
                     }
-                    let center = D2D1_ELLIPSE {
+                    let core = D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: radius * 0.22,
-                        radiusY: radius * 0.22,
+                        radiusX: half * 0.24,
+                        radiusY: half * 0.24,
                     };
-                    self.dc_target.FillEllipse(&center, &brush);
+                    self.dc_target.FillEllipse(&core, &brush);
                 }
             }
         }
@@ -507,7 +667,6 @@ impl PillRenderer {
         alpha: f32,
     ) {
         unsafe {
-            // Track circle
             if let Some(track) = self.brush(rgba(1.0, 1.0, 1.0, 0.16 * alpha)) {
                 let ell = D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
@@ -518,7 +677,6 @@ impl PillRenderer {
             }
 
             let Some(pct) = percent else {
-                // Local-only active indicator dot for Claude when no percentage cache exists
                 let (r, g, b) = fallback_rgb;
                 if let Some(dot) = self.brush(rgba(r, g, b, 0.90 * alpha)) {
                     let ell = D2D1_ELLIPSE {
@@ -547,7 +705,6 @@ impl PillRenderer {
                 return;
             }
             if clamped < 0.8 {
-                // Draw a tiny crisp start dot so 0% still feels alive
                 let dot = D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy - radius },
                     radiusX: 1.15,
@@ -595,6 +752,7 @@ impl PillRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_layered_window(
         &mut self,
         hwnd: windows::Win32::Foundation::HWND,
@@ -605,10 +763,12 @@ impl PillRenderer {
         dock_mode: DockMode,
         expand_t: f32,
         hovered: bool,
+        hovered_action: Option<CardAction>,
     ) -> Result<(), String> {
         let w = geom.total_w_px.max(2);
         let h = geom.total_h_px.max(2);
         self.ensure_surface(w, h)?;
+        self.ensure_native_icons(snapshot);
 
         let scale = geom.scale;
         let inv_scale = 1.0 / scale;
@@ -628,7 +788,7 @@ impl PillRenderer {
             self.dc_target.SetDpi(96.0 * scale, 96.0 * scale);
             self.dc_target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-            // 1. Draw top collapsed pill overlay (glass tint + subtle border + AI quota chips)
+            // 1. Top collapsed pill overlay
             let pill_l = geom.pill_local_px.left as f32 * inv_scale;
             let pill_t = geom.pill_local_px.top as f32 * inv_scale;
             let pill_r = geom.pill_local_px.right as f32 * inv_scale;
@@ -644,7 +804,6 @@ impl PillRenderer {
                 radiusY: PILL_RADIUS_DP - 0.5,
             };
 
-            // Subtle dark graphite glass sheen layered over DWM Acrylic
             let fill_alpha = if hovered { 0.34 } else { 0.26 };
             if let Some(bg) = self.brush(rgba(0.04, 0.045, 0.06, fill_alpha)) {
                 self.dc_target.FillRoundedRectangle(&pill_rr, &bg);
@@ -659,7 +818,6 @@ impl PillRenderer {
             let cy = (pill_t + pill_b) * 0.5;
             for (idx, p) in visible.iter().enumerate() {
                 if idx > 0 {
-                    // Subtle vertical hairline divider
                     if let Some(div) = self.brush(rgba(1.0, 1.0, 1.0, 0.11)) {
                         self.dc_target.DrawLine(
                             D2D_POINT_2F {
@@ -680,10 +838,10 @@ impl PillRenderer {
 
                 let item_w = estimate_item_width_dp(p);
                 let icon_cx = cur_x + 13.0;
-                self.draw_brand_icon(p.kind, icon_cx, cy, 6.6, 0.98);
+                self.draw_brand_icon(p.kind, icon_cx, cy, 7.6, 0.98);
 
                 let text = p.pill_display_text();
-                let text_l = icon_cx + 9.0;
+                let text_l = icon_cx + 10.0;
                 let ring_cx = cur_x + item_w - 13.0;
                 let text_r = (ring_cx - 9.0).max(text_l + 18.0);
                 self.draw_text(
@@ -710,7 +868,7 @@ impl PillRenderer {
                 cur_x += item_w;
             }
 
-            // 2. Draw expanded detail card below pill when hovering
+            // 2. Expanded detail card below pill when hovering
             let t = expand_t.clamp(0.0, 1.0);
             if t > 0.01 && geom.card_local_px.bottom > geom.card_local_px.top {
                 let cl = geom.card_local_px.left as f32 * inv_scale;
@@ -736,7 +894,6 @@ impl PillRenderer {
                     self.dc_target.DrawRoundedRectangle(&card_rr, &border, 1.0, None);
                 }
 
-                // Clip interior content to card bounds during expansion animation
                 self.dc_target.PushAxisAlignedClip(
                     &D2D_RECT_F {
                         left: cl + 1.0,
@@ -749,7 +906,18 @@ impl PillRenderer {
 
                 let content_a = ((t - 0.15) / 0.85).clamp(0.0, 1.0);
                 if content_a > 0.01 {
-                    self.draw_card_contents(cl, ct, cr, cb, snapshot, dock_mode, content_a);
+                    self.draw_card_contents(
+                        cl,
+                        ct,
+                        cr,
+                        cb,
+                        geom,
+                        inv_scale,
+                        snapshot,
+                        dock_mode,
+                        hovered_action,
+                        content_a,
+                    );
                 }
 
                 self.dc_target.PopAxisAlignedClip();
@@ -757,7 +925,6 @@ impl PillRenderer {
 
             let _ = self.dc_target.EndDraw(None, None);
 
-            // Push premultiplied bitmap to Win32 layered window
             let pt_dst = POINT {
                 x: screen_x,
                 y: screen_y,
@@ -787,14 +954,18 @@ impl PillRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_card_contents(
         &self,
         cl: f32,
         ct: f32,
         cr: f32,
         cb: f32,
+        geom: &LayoutGeometry,
+        inv_scale: f32,
         snapshot: &AppSnapshot,
         dock_mode: DockMode,
+        hovered_action: Option<CardAction>,
         a: f32,
     ) {
         let pad = 12.0;
@@ -807,7 +978,7 @@ impl PillRenderer {
             D2D_RECT_F {
                 left: cl + pad,
                 top: ct + 8.0,
-                right: cr - 110.0,
+                right: cr - 120.0,
                 bottom: ct + 28.0,
             },
             rgba(0.96, 0.97, 1.0, 0.95 * a),
@@ -818,17 +989,21 @@ impl PillRenderer {
             DockMode::IslandLeft => "吸附左侧",
             DockMode::IslandRight => "吸附右侧",
         };
-        let header_right = format!("{} · {}", mode_str, format_updated_time(Some(snapshot.last_scan_unix)));
+        let header_right = format!(
+            "{} · {}",
+            mode_str,
+            format_relative_age(Some(snapshot.last_scan_unix), now_unix)
+        );
         self.draw_text(
             &header_right,
             &self.fmt_small_right,
             D2D_RECT_F {
-                left: cl + 120.0,
+                left: cl + 115.0,
                 top: ct + 8.0,
                 right: cr - pad,
                 bottom: ct + 28.0,
             },
-            rgba(0.68, 0.72, 0.80, 0.82 * a),
+            rgba(0.68, 0.72, 0.80, 0.85 * a),
         );
 
         let mut y = ct + 34.0;
@@ -870,25 +1045,25 @@ impl PillRenderer {
 
             let ix = cl + pad + 10.0;
             let ir = cr - pad - 10.0;
-            let mut cy = y + 16.0;
+            let title_cy = y + 16.0;
 
-            // Provider title row: Icon + Name + Plan badge | Source badge
-            self.draw_brand_icon(p.kind, ix + 6.0, cy, 6.2, 0.96 * a);
+            // Provider title row: Official Icon + Name + Plan badge | Source + Relative Refresh Age
+            self.draw_brand_icon(p.kind, ix + 7.0, title_cy, 7.2, 0.96 * a);
             self.draw_text(
                 p.kind.display_name(),
                 &self.fmt_section,
                 D2D_RECT_F {
-                    left: ix + 18.0,
+                    left: ix + 20.0,
                     top: y + 6.0,
-                    right: ix + 110.0,
+                    right: ix + 108.0,
                     bottom: y + 26.0,
                 },
                 rgba(0.98, 0.98, 1.0, 0.96 * a),
             );
 
             if let Some(ref plan) = p.plan_badge {
-                let badge_l = ix + 68.0;
-                let badge_w = (plan.len() as f32 * 7.2 + 12.0).max(34.0);
+                let badge_l = ix + 64.0;
+                let badge_w = (plan.len() as f32 * 7.2 + 12.0).max(32.0);
                 let badge_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: badge_l,
@@ -899,9 +1074,8 @@ impl PillRenderer {
                     radiusX: 5.0,
                     radiusY: 5.0,
                 };
-                let (br, bg, bb) = p.kind.brand_rgb();
                 unsafe {
-                    if let Some(bbg) = self.brush(rgba(br, bg, bb, 0.22 * a)) {
+                    if let Some(bbg) = self.brush(rgba(0.26, 0.82, 0.65, 0.22 * a)) {
                         self.dc_target.FillRoundedRectangle(&badge_rr, &bbg);
                     }
                 }
@@ -909,25 +1083,29 @@ impl PillRenderer {
                     plan,
                     &self.fmt_badge,
                     badge_rr.rect,
-                    rgba(br * 0.7 + 0.3, bg * 0.7 + 0.3, bb * 0.7 + 0.3, 0.96 * a),
+                    rgba(0.55, 0.95, 0.82, 0.96 * a),
                 );
             }
 
-            self.draw_text(
+            let source_and_age = format!(
+                "{} · {}",
                 p.source.label(),
+                format_relative_age(p.updated_at_unix, now_unix)
+            );
+            self.draw_text(
+                &source_and_age,
                 &self.fmt_small_right,
                 D2D_RECT_F {
-                    left: ix + 110.0,
+                    left: ix + 96.0,
                     top: y + 6.0,
                     right: ir,
                     bottom: y + 26.0,
                 },
-                rgba(0.65, 0.70, 0.78, 0.85 * a),
+                rgba(0.67, 0.72, 0.80, 0.86 * a),
             );
 
-            cy = y + 30.0;
+            let mut cy = y + 30.0;
 
-            // Quota progress bars
             for w in &p.windows {
                 self.draw_text(
                     &w.label,
@@ -959,7 +1137,6 @@ impl PillRenderer {
                     rgba(0.78, 0.82, 0.89, 0.90 * a),
                 );
 
-                // Progress bar track + fill
                 let bar_t = cy + 20.0;
                 let bar_h = 5.0;
                 let bar_w = ir - ix;
@@ -999,7 +1176,6 @@ impl PillRenderer {
                 cy += 34.0;
             }
 
-            // Local metrics (e.g., Claude read-only token & cache stats)
             if !p.local_metrics.is_empty() {
                 for (k, v) in &p.local_metrics {
                     self.draw_text(
@@ -1058,18 +1234,78 @@ impl PillRenderer {
             y += sec_h + 8.0;
         }
 
-        // Bottom subtle footer hint
-        self.draw_text(
-            "左键拖拽 · 右键菜单切换吸附与模块",
-            &self.fmt_small,
-            D2D_RECT_F {
-                left: cl + pad,
-                top: cb - 20.0,
-                right: cr - pad,
-                bottom: cb - 5.0,
-            },
-            rgba(0.58, 0.63, 0.72, 0.72 * a),
-        );
+        // Interactive footer action buttons: [吸附左侧] [吸附右侧] [立即刷新]
+        let buttons = [
+            (
+                CardAction::DockLeft,
+                geom.actions_local_px.dock_left,
+                "吸附左侧",
+                dock_mode == DockMode::IslandLeft,
+            ),
+            (
+                CardAction::DockRight,
+                geom.actions_local_px.dock_right,
+                "吸附右侧",
+                dock_mode == DockMode::IslandRight,
+            ),
+            (
+                CardAction::RefreshNow,
+                geom.actions_local_px.refresh,
+                "立即刷新",
+                false,
+            ),
+        ];
+
+        for (action, r_px, label, active) in buttons {
+            if r_px.right <= r_px.left || r_px.bottom <= r_px.top {
+                continue;
+            }
+            let r_dp = D2D_RECT_F {
+                left: r_px.left as f32 * inv_scale,
+                top: r_px.top as f32 * inv_scale,
+                right: r_px.right as f32 * inv_scale,
+                bottom: r_px.bottom as f32 * inv_scale,
+            };
+            let is_hov = hovered_action == Some(action);
+            let bg_col = if active {
+                rgba(0.30, 0.66, 1.0, (if is_hov { 0.34 } else { 0.24 }) * a)
+            } else if is_hov {
+                rgba(1.0, 1.0, 1.0, 0.16 * a)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.07 * a)
+            };
+            let border_col = if active {
+                rgba(0.45, 0.76, 1.0, 0.55 * a)
+            } else if is_hov {
+                rgba(1.0, 1.0, 1.0, 0.28 * a)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.10 * a)
+            };
+            let text_col = if active {
+                rgba(0.86, 0.95, 1.0, 0.98 * a)
+            } else if is_hov {
+                rgba(1.0, 1.0, 1.0, 0.96 * a)
+            } else {
+                rgba(0.80, 0.84, 0.90, 0.90 * a)
+            };
+
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r_dp,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            unsafe {
+                if let Some(b) = self.brush(bg_col) {
+                    self.dc_target.FillRoundedRectangle(&rr, &b);
+                }
+                if let Some(bd) = self.brush(border_col) {
+                    self.dc_target.DrawRoundedRectangle(&rr, &bd, 0.9, None);
+                }
+            }
+            self.draw_text(label, &self.fmt_btn, r_dp, text_col);
+        }
+
+        let _ = cb;
     }
 }
 
