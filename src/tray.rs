@@ -268,7 +268,7 @@ pub fn show_context_menu(
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         };
 
-        add_item(0, "AI Quota Pill v0.1.0", false, true);
+        add_item(0, "AI Quota Pill v0.1.1", false, true);
         add_sep();
 
         add_item(

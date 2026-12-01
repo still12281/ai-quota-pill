@@ -551,18 +551,18 @@ impl AppState {
             self.dirty = false;
         }
 
-        // 7. Adaptive timer pacing
+        // 7. Adaptive timer pacing (idle dock sleeps at 50ms checking cached HWNDs; wakes to 8ms / ~120Hz on 1px change)
         let hover_pending = self.hover_enter_at.is_some() || self.hover_leave_at.is_some();
         let next_ms = if animating_pos || animating_expand || self.dragging {
             8
         } else if self.hover_raw || hover_pending {
             24
         } else if tracking_island {
-            33
+            50
         } else if self.cfg.dock_mode != DockMode::Free {
-            120
-        } else {
             160
+        } else {
+            200
         };
         self.set_timer_rate(next_ms);
     }

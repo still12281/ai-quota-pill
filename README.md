@@ -46,8 +46,9 @@
 | :--- | :--- | :--- |
 | 单文件 EXE 体积 | **0.60 MB** (`630 KB`) | LTO + `strip = true`，零外部 DLL/运行时依赖 |
 | 便携 ZIP 体积 | **0.31 MB** (`325 KB`) | 含 EXE、`README.md`、`LICENSE` |
-| 私有独占内存 (Private Memory) | **~4.0 ~ 14.7 MB** | 启动态约 4.1 MB，交互桌面稳态（含 DWM/WIC/TLS/字体缓存）约 14.7 MB |
-| 总工作集 (Working Set) | **~17.8 ~ 42.9 MB** | 含 Windows 共享系统 DLL（`d2d1`/`dwrite`/`winhttp`/`dwmapi`）映射 |
+| 私有独占内存 (Private Memory) | **~5.6 ~ 14.7 MB** | 稳态启动 ~5.6 MB，完整交互桌面态（含 DWM/WIC/TLS/字体缓存）~14.7 MB |
+| 总工作集 (Working Set) | **~21.4 ~ 42.9 MB** | 含 Windows 共享系统 DLL（`d2d1`/`dwrite`/`winhttp`/`dwmapi`）映射 |
+| 稳态空闲 CPU 占用（v0.1.1） | **~5.2 ms/s（任务管理器 `0%`）** | 句柄缓存 + O(1) 单文件 `stat` 监听 + 4s 进程快照，较 v0.1.0 降低 ~83% |
 | 依赖 Crate 数量 | **4 个直接依赖** | `windows 0.58`、`serde`、`serde_json`、`chrono` |
 
 ---
@@ -82,7 +83,8 @@ flowchart LR
      - **前景内容层（`src/renderer.rs`）**：`WS_EX_LAYERED` 窗口通过 Direct2D `ID2D1DCRenderTarget`（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`，避免加载数十 MB GPU 驱动栈）绘制到 32bpp PBGRA DIBSection，经 `UpdateLayeredWindow` 合成；每次同步将背板 `SetWindowPos` 严格置于 Overlay 正后方。
 2. **为什么吸附 Windhawk v1.4.0 不能只追踪 `Windhawk.DynamicIslandForWindows`？**
    - 经核查 `dynamic-island-for-windows` v1.4.0 源码，其主窗口启用了 `UsesFixedStage = true`，是一个**固定约 936×364px 的透明大舞台**，灵动岛展开/收起时主窗口 `GetWindowRect` 不会改变。
-   - 因此 `src/island.rs` **优先枚举所有可见的 `DynamicIslandBackdrop` 窗口求并集外接矩形**（支持分体双胶囊并实时反映展开/收起宽度），仅在无背板时回退主窗口估算；同时记忆灵动岛收起态高度作为垂直居中基准，防止灵动岛向下展开为媒体大卡片时额度胶囊跟着下坠。
+   - 因此 `src/island.rs` **优先追踪可见的 `DynamicIslandBackdrop` 窗口并集外接矩形**（支持分体双胶囊并实时反映展开/收起宽度），仅在无背板时回退主窗口估算；同时记忆灵动岛收起态高度作为垂直居中基准，防止灵动岛向下展开为媒体大卡片时额度胶囊跟着下坠。
+   - **低功耗句柄缓存（v0.1.1）**：常规帧直接对缓存的 1~2 个 `DynamicIslandBackdrop` 句柄调用 `IsWindowVisible` + `GetWindowRect`（< 0.01ms，零堆分配），仅在句柄失效或每 1.5s 通过栈上 UTF-16 比对刷新一次 `EnumWindows`，静止态 50ms 节能退避、动 1px 瞬间切回 ~120Hz 阻尼插值。
 3. **右键菜单失焦与移出自动关闭的 Win32 陷阱**
    - 若直接以带 `WS_EX_NOACTIVATE` 的悬浮窗口调用 `TrackPopupMenu`，点击外部或移走鼠标时菜单容易残留。
    - `src/app.rs` 使用一个独立的隐藏可激活宿主窗口 `AiQuotaPill.MenuHost` 承载菜单并转发 `WM_COMMAND`；右键前立即收起悬停卡片，菜单开启期间通过 `#32768` 窗口矩形检测鼠标距离，远离菜单 > 64px 持续 240ms 即自动调用 `EndMenu()` 收起。

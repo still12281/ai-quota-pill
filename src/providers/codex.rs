@@ -13,6 +13,8 @@ pub struct CodexState {
     backoff_level: u32,
     /// Last seen newest session jsonl signature (path, file_size, mtime) for zero-cost change detection
     last_jsonl_sig: Option<(PathBuf, u64, SystemTime)>,
+    /// Last time we walked the sessions directory tree to discover newly created rollout files
+    last_dir_scan: Option<Instant>,
     /// Timestamp of the latest rate_limits event parsed from local jsonl
     last_jsonl_event_unix: Option<i64>,
     /// Timestamp of the latest live wham/usage calibration
@@ -295,8 +297,8 @@ fn pick_pill_percent(windows: &[QuotaWindow]) -> Option<f32> {
 }
 
 /// Ultra-lightweight local log watcher: called every ~2s while Codex is running.
-/// Returns `Some(snapshot)` ONLY when the newest local session `.jsonl` actually grew/changed
-/// with a fresher `rate_limits` event (zero network calls, zero 429 risk, real-time during tasks!).
+/// Fast path performs a single O(1) `fs::metadata()` stat on the last-known session file;
+/// only rescans the sessions directory every 20s to pick up brand-new conversation files.
 pub fn poll_codex_local_delta(
     state: &mut CodexState,
     running: bool,
@@ -305,14 +307,37 @@ pub fn poll_codex_local_delta(
     if !running || !enabled {
         return None;
     }
-    let files = find_newest_session_files();
-    let newest = files.first()?;
-    if state.last_jsonl_sig.as_ref() == Some(newest) {
-        return None;
-    }
 
-    // File grew or a newer session file appeared -> parse tail immediately
-    let (path, len, mtime) = newest.clone();
+    let now = Instant::now();
+    let need_dir_rescan = state.last_jsonl_sig.is_none()
+        || state
+            .last_dir_scan
+            .map(|t| now.duration_since(t) >= Duration::from_secs(20))
+            .unwrap_or(true);
+
+    let candidate: (PathBuf, u64, SystemTime) = if !need_dir_rescan {
+        let (ref cached_path, cached_len, cached_mtime) = state.last_jsonl_sig.as_ref()?;
+        let Ok(meta) = fs::metadata(cached_path) else {
+            state.last_dir_scan = None;
+            return None;
+        };
+        let cur_len = meta.len();
+        let cur_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if cur_len == *cached_len && cur_mtime == *cached_mtime {
+            return None;
+        }
+        (cached_path.clone(), cur_len, cur_mtime)
+    } else {
+        state.last_dir_scan = Some(now);
+        let files = find_newest_session_files();
+        let newest = files.into_iter().next()?;
+        if state.last_jsonl_sig.as_ref() == Some(&newest) {
+            return None;
+        }
+        newest
+    };
+
+    let (path, len, mtime) = candidate;
     state.last_jsonl_sig = Some((path.clone(), len, mtime));
 
     let tail = read_tail_utf8(&path, 512 * 1024)?;
@@ -390,6 +415,7 @@ pub fn fetch_codex(state: &mut CodexState, running: bool, enabled: bool) -> Prov
                                         // Snapshot current newest jsonl signature so only *future* writes override
                                         if let Some(newest) = find_newest_session_files().into_iter().next() {
                                             state.last_jsonl_sig = Some(newest);
+                                            state.last_dir_scan = Some(now);
                                         }
                                         snap.plan_badge = plan;
                                         snap.pill_percent = pick_pill_percent(&windows);

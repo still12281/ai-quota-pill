@@ -84,6 +84,8 @@ pub fn spawn_poller(
     thread::spawn(move || {
         let mut codex_state = codex::CodexState::default();
         let mut prev_procs = RunningAiProcesses::default();
+        let mut last_proc_scan: Option<Instant> = None;
+        let mut cached_procs = crate::process::ProcessSnapshot::default();
         let mut last_codex_fetch: Option<Instant> = None;
         let mut last_agy_fetch: Option<Instant> = None;
         let mut last_claude_fetch: Option<Instant> = None;
@@ -97,7 +99,17 @@ pub fn spawn_poller(
             let forced = shared.force_refresh.swap(false, Ordering::SeqCst);
             let fast_local = shared.fast_local_refresh.swap(false, Ordering::SeqCst);
             let now = Instant::now();
-            let procs = scan_processes();
+
+            // Scan Win32 process list every 4s (or on forced refresh) to keep idle CPU near 0%
+            let proc_due = forced
+                || last_proc_scan
+                    .map(|t| now.duration_since(t) >= Duration::from_secs(4))
+                    .unwrap_or(true);
+            if proc_due {
+                cached_procs = scan_processes();
+                last_proc_scan = Some(now);
+            }
+            let procs = &cached_procs;
 
             let mut current = shared.latest_snapshot();
             let mut changed = false;

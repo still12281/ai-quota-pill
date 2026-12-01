@@ -1,6 +1,6 @@
 [package]
 name = "ai-quota-pill"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["AI Quota Pill Contributors"]
 description = "Ultra-lightweight native Windows 11 Acrylic floating pill for monitoring local AI quota usage (Codex, Antigravity, Claude) with Windhawk Dynamic Island docking."
