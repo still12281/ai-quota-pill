@@ -1,7 +1,7 @@
 use crate::config::{is_autostart_enabled, AppConfig, DockMode, IslandHiddenBehavior};
 use std::ffi::c_void;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP,
@@ -11,10 +11,10 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_NULL,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, EndMenu,
+    FindWindowW, GetCursorPos, GetWindowRect, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 101;
@@ -30,8 +30,17 @@ pub const CMD_TOGGLE_ANTIGRAVITY: usize = 1021;
 pub const CMD_TOGGLE_CLAUDE: usize = 1022;
 pub const CMD_TOGGLE_FULLSCREEN: usize = 1030;
 pub const CMD_TOGGLE_AUTOSTART: usize = 1031;
+pub const CMD_TOGGLE_MANUAL_HIDE: usize = 1035;
 pub const CMD_REFRESH_NOW: usize = 1040;
 pub const CMD_EXIT: usize = 1099;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuOrigin {
+    /// Opened from the top floating pill: open downward so it never overlaps the pill.
+    Pill,
+    /// Opened from the bottom taskbar tray icon: open upward.
+    Tray,
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -45,7 +54,7 @@ fn create_procedural_tray_icon() -> Option<HICON> {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: SIZE,
-                biHeight: -SIZE, // top-down
+                biHeight: -SIZE,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -72,13 +81,10 @@ fn create_procedural_tray_icon() -> Option<HICON> {
                 let dy = y as f32 - cy;
                 let dist = (dx * dx + dy * dy).sqrt();
 
-                // Dark graphite circular pill badge
                 let bg_cov = (14.5 - dist).clamp(0.0, 1.0);
-                // Crisp outer subtle border
                 let rim_cov = ((1.2 - (dist - 13.8).abs()).clamp(0.0, 1.0)) * 0.45;
-                // Luminous teal/blue quota ring arc (75% sweep)
                 let ring_dist = (dist - 9.2).abs();
-                let angle = dy.atan2(dx); // -PI..PI
+                let angle = dy.atan2(dx);
                 let arc_cov = if angle > -2.35 {
                     (2.3 - ring_dist).clamp(0.0, 1.0)
                 } else {
@@ -97,7 +103,6 @@ fn create_procedural_tray_icon() -> Option<HICON> {
                 }
 
                 if arc_cov > 0.0 {
-                    // Gradient from emerald-teal to luminous sky-blue
                     let t = ((angle + std::f32::consts::PI) / (2.0 * std::f32::consts::PI))
                         .clamp(0.0, 1.0);
                     let ar = 48.0 * (1.0 - t) + 100.0 * t;
@@ -145,7 +150,7 @@ impl TrayIcon {
             hicon,
             added: false,
         };
-        tray.add("AI Quota Pill · 本地 AI 额度胶囊");
+        tray.add("AI Quota Pill · 左键显隐 / 右键菜单");
         tray
     }
 
@@ -154,7 +159,13 @@ impl TrayIcon {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_TIP | if self.hicon.is_some() { NIF_ICON } else { Default::default() },
+            uFlags: NIF_MESSAGE
+                | NIF_TIP
+                | if self.hicon.is_some() {
+                    NIF_ICON
+                } else {
+                    Default::default()
+                },
             uCallbackMessage: WM_TRAY_ICON,
             hIcon: self.hicon.unwrap_or_default(),
             ..Default::default()
@@ -203,7 +214,38 @@ impl Drop for TrayIcon {
     }
 }
 
-pub fn show_context_menu(hwnd: HWND, cfg: &AppConfig) {
+/// Find the active Win32 popup menu window (`#32768`) rect, if currently visible.
+pub fn find_active_popup_menu_rect() -> Option<RECT> {
+    unsafe {
+        let cls = to_wide_null("#32768");
+        let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) else {
+            return None;
+        };
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            Some(rc)
+        } else {
+            None
+        }
+    }
+}
+
+/// Programmatically dismiss an open popup menu when cursor leaves far away.
+pub fn dismiss_popup_menu() {
+    unsafe {
+        let _ = EndMenu();
+    }
+}
+
+pub fn show_context_menu(
+    owner_hwnd: HWND,
+    cfg: &AppConfig,
+    manually_hidden: bool,
+    origin: MenuOrigin,
+) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -227,6 +269,18 @@ pub fn show_context_menu(hwnd: HWND, cfg: &AppConfig) {
         };
 
         add_item(0, "AI Quota Pill v0.1.0", false, true);
+        add_sep();
+
+        add_item(
+            CMD_TOGGLE_MANUAL_HIDE,
+            if manually_hidden {
+                "显示额度胶囊 (Ctrl+Alt+Q)"
+            } else {
+                "隐藏额度胶囊 (Ctrl+Alt+Q)"
+            },
+            false,
+            false,
+        );
         add_sep();
 
         add_item(
@@ -257,7 +311,7 @@ pub fn show_context_menu(hwnd: HWND, cfg: &AppConfig) {
         );
         add_item(
             CMD_HIDDEN_FOLLOW,
-            "灵动岛隐藏时：跟随隐藏",
+            "灵动岛隐藏时：跟随隐藏 (配合 Ctrl+Alt+D)",
             cfg.island_hidden_behavior == IslandHiddenBehavior::FollowHide,
             false,
         );
@@ -296,17 +350,24 @@ pub fn show_context_menu(hwnd: HWND, cfg: &AppConfig) {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
+        let _ = SetForegroundWindow(owner_hwnd);
+
+        let align_flags = match origin {
+            MenuOrigin::Pill => TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+            MenuOrigin::Tray => TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+        };
+        let anchor_y = match origin {
+            MenuOrigin::Pill => pt.y + 8,
+            MenuOrigin::Tray => pt.y,
+        };
+
+        let _ = TrackPopupMenu(menu, align_flags, pt.x, anchor_y, 0, owner_hwnd, None);
+        let _ = PostMessageW(
+            owner_hwnd,
+            WM_NULL,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
         );
-        let _ = PostMessageW(hwnd, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
         let _ = DestroyMenu(menu);
     }
 }

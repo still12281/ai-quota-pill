@@ -12,9 +12,10 @@ use crate::renderer::{
     compute_layout, compute_pill_width_dp, CardAction, LayoutGeometry, PillRenderer, PILL_HEIGHT_DP,
 };
 use crate::tray::{
-    show_context_menu, TrayIcon, CMD_DOCK_FREE, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_EXIT,
-    CMD_HIDDEN_FALLBACK, CMD_HIDDEN_FOLLOW, CMD_REFRESH_NOW, CMD_TOGGLE_ANTIGRAVITY,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_CLAUDE, CMD_TOGGLE_CODEX, CMD_TOGGLE_FULLSCREEN, WM_TRAY_ICON,
+    dismiss_popup_menu, find_active_popup_menu_rect, show_context_menu, MenuOrigin, TrayIcon,
+    CMD_DOCK_FREE, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_EXIT, CMD_HIDDEN_FALLBACK, CMD_HIDDEN_FOLLOW,
+    CMD_REFRESH_NOW, CMD_TOGGLE_ANTIGRAVITY, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_CLAUDE,
+    CMD_TOGGLE_CODEX, CMD_TOGGLE_FULLSCREEN, CMD_TOGGLE_MANUAL_HIDE, WM_TRAY_ICON,
 };
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -23,20 +24,25 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const OVERLAY_CLASS: &str = "AiQuotaPill.OverlayWindow";
+const MENU_HOST_CLASS: &str = "AiQuotaPill.MenuHost";
 const WM_QUOTA_UPDATED: u32 = WM_APP + 201;
 const TIMER_TICK_ID: usize = 1;
+const HOTKEY_TOGGLE_HIDE_ID: i32 = 1;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -44,6 +50,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 struct AppState {
     hwnd: HWND,
+    menu_host_hwnd: HWND,
     cfg: AppConfig,
     shared: Arc<SharedPollerState>,
     snapshot: AppSnapshot,
@@ -67,6 +74,10 @@ struct AppState {
     hovered_action: Option<CardAction>,
     last_card_clock_repaint: Instant,
 
+    // Popup context menu auto-dismiss state
+    menu_open: bool,
+    menu_outside_since: Option<Instant>,
+
     // Drag state
     dragging: bool,
     drag_moved: bool,
@@ -75,6 +86,7 @@ struct AppState {
 
     // Visibility & timer pacing
     visible: bool,
+    manually_hidden: bool,
     fullscreen_hidden: bool,
     last_fullscreen_check: Instant,
     last_frame_time: Instant,
@@ -177,6 +189,19 @@ impl AppState {
         false
     }
 
+    fn collapse_card_immediately(&mut self) {
+        self.want_expanded = false;
+        self.hover_raw = false;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.hovered_action = None;
+        if self.expand_t > 0.001 {
+            self.expand_t = 0.0;
+            self.card_backdrop.hide();
+            self.dirty = true;
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = now
@@ -185,8 +210,34 @@ impl AppState {
             .clamp(0.001, 0.1);
         self.last_frame_time = now;
 
-        // 1. Hide completely when no enabled AI client is running
-        if self.snapshot.visible_providers().is_empty() {
+        // 0. While context menu is open, auto-dismiss if cursor moves well outside the menu
+        if self.menu_open {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor).is_ok() } {
+                if let Some(mrc) = find_active_popup_menu_rect() {
+                    let margin = 64;
+                    let near_menu = cursor.x >= mrc.left - margin
+                        && cursor.x <= mrc.right + margin
+                        && cursor.y >= mrc.top - margin
+                        && cursor.y <= mrc.bottom + margin;
+                    if near_menu {
+                        self.menu_outside_since = None;
+                    } else if let Some(since) = self.menu_outside_since {
+                        if now.duration_since(since).as_millis() >= 240 {
+                            self.menu_outside_since = None;
+                            dismiss_popup_menu();
+                        }
+                    } else {
+                        self.menu_outside_since = Some(now);
+                    }
+                }
+            }
+            self.set_timer_rate(40);
+            return;
+        }
+
+        // 1. Hide completely when user manually toggled hide or no enabled AI client is running
+        if self.manually_hidden || self.snapshot.visible_providers().is_empty() {
             self.hide_all();
             self.set_timer_rate(400);
             return;
@@ -563,6 +614,15 @@ impl AppState {
                 let currently = is_autostart_enabled();
                 let _ = set_autostart(!currently);
             }
+            CMD_TOGGLE_MANUAL_HIDE => {
+                self.manually_hidden = !self.manually_hidden;
+                if self.manually_hidden {
+                    self.hide_all();
+                } else {
+                    self.dirty = true;
+                    self.tick();
+                }
+            }
             CMD_REFRESH_NOW => {
                 self.shared.trigger_refresh();
             }
@@ -580,6 +640,59 @@ impl AppState {
             self.tick();
         }
         false
+    }
+}
+
+unsafe extern "system" fn menu_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_COMMAND {
+        let main_hwnd = APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.hwnd))
+        });
+        if let Some(mh) = main_hwnd {
+            let _ = PostMessageW(mh, WM_COMMAND, wparam, lparam);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn open_popup_menu(origin: MenuOrigin) {
+    let menu_ctx = APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(ref mut app) = *guard {
+                // Immediately collapse the hover card so it never lingers behind the context menu
+                app.collapse_card_immediately();
+                if app.visible && app.dirty {
+                    app.tick();
+                }
+                app.menu_open = true;
+                app.menu_outside_since = None;
+                app.set_timer_rate(40);
+                return Some((app.menu_host_hwnd, app.cfg.clone(), app.manually_hidden));
+            }
+        }
+        None
+    });
+
+    if let Some((host, cfg, manually_hidden)) = menu_ctx {
+        show_context_menu(host, &cfg, manually_hidden, origin);
+        APP.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(ref mut app) = *guard {
+                    app.menu_open = false;
+                    app.menu_outside_since = None;
+                    app.dirty = true;
+                    app.tick();
+                }
+            }
+        });
     }
 }
 
@@ -741,27 +854,33 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            let cfg_copy = APP.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|a| a.cfg.clone()))
-            });
-            if let Some(cfg) = cfg_copy {
-                show_context_menu(hwnd, &cfg);
-            }
+            open_popup_menu(MenuOrigin::Pill);
             return LRESULT(0);
         }
         WM_TRAY_ICON => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-            if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
-                let cfg_copy = APP.with(|cell| {
-                    cell.try_borrow()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|a| a.cfg.clone()))
+            if mouse_msg == WM_RBUTTONUP {
+                open_popup_menu(MenuOrigin::Tray);
+            } else if mouse_msg == WM_LBUTTONUP {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut app) = *guard {
+                            app.handle_command(CMD_TOGGLE_MANUAL_HIDE);
+                        }
+                    }
                 });
-                if let Some(cfg) = cfg_copy {
-                    show_context_menu(hwnd, &cfg);
-                }
+            }
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_HIDE_ID {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(ref mut app) = *guard {
+                            app.handle_command(CMD_TOGGLE_MANUAL_HIDE);
+                        }
+                    }
+                });
             }
             return LRESULT(0);
         }
@@ -781,12 +900,18 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_HIDE_ID);
             let _ = KillTimer(hwnd, TIMER_TICK_ID);
-            APP.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut() {
-                    *guard = None;
-                }
+            let menu_host = APP.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.take().map(|a| a.menu_host_hwnd))
             });
+            if let Some(mh) = menu_host {
+                if !mh.0.is_null() {
+                    let _ = DestroyWindow(mh);
+                }
+            }
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -829,6 +954,42 @@ pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW(overlay): {e}"))?;
 
+        let menu_cls_w = to_wide_null(MENU_HOST_CLASS);
+        let menu_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(menu_host_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(menu_cls_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&menu_wc);
+
+        // Hidden activatable host window (without WS_EX_NOACTIVATE) so Win32 context menu
+        // dismisses immediately on any outside click, focus change, or Esc key.
+        let menu_host_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(menu_cls_w.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(menu_host): {e}"))?;
+
+        // Global quick hide/show hotkey: Ctrl + Alt + Q
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_TOGGLE_HIDE_ID,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+            b'Q' as u32,
+        );
+
         let cfg = AppConfig::load();
         let shared = SharedPollerState::new(cfg.clone());
         let renderer = PillRenderer::new()?;
@@ -839,6 +1000,7 @@ pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
         let initial_snap = shared.latest_snapshot();
         let state = AppState {
             hwnd,
+            menu_host_hwnd,
             cfg,
             shared: shared.clone(),
             snapshot: initial_snap,
@@ -857,11 +1019,14 @@ pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
             want_expanded: false,
             hovered_action: None,
             last_card_clock_repaint: Instant::now(),
+            menu_open: false,
+            menu_outside_since: None,
             dragging: false,
             drag_moved: false,
             drag_start_cursor: POINT::default(),
             drag_start_pill: POINT::default(),
             visible: false,
+            manually_hidden: false,
             fullscreen_hidden: false,
             last_fullscreen_check: Instant::now(),
             last_frame_time: Instant::now(),

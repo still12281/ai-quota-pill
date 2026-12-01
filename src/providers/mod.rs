@@ -103,11 +103,15 @@ pub fn spawn_poller(
             let mut changed = false;
 
             // Codex: dual-channel (periodic live API calibration + real-time 2s local session jsonl delta)
-            let codex_live_due = forced
+            // Guard manual refresh with a 30s cooldown against live API to protect account from rate limits.
+            let live_cooldown_ok = last_codex_fetch
+                .map(|t| now.duration_since(t) >= Duration::from_secs(30))
+                .unwrap_or(true);
+            let codex_live_due = (forced && live_cooldown_ok)
                 || (procs.ai.codex && !prev_procs.codex)
                 || last_codex_fetch
                     .map(|t| {
-                        now.duration_since(t) >= Duration::from_secs(cfg.codex_refresh_secs.max(60))
+                        now.duration_since(t) >= Duration::from_secs(cfg.codex_refresh_secs.max(120))
                     })
                     .unwrap_or(true);
 
