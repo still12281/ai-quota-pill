@@ -1,0 +1,808 @@
+use crate::backdrop::AcrylicBackdrop;
+use crate::config::{
+    is_autostart_enabled, set_autostart, AppConfig, DockMode, IslandHiddenBehavior,
+};
+use crate::island::{
+    clamp_to_virtual_screen, find_dynamic_island, get_dpi_scale_for_point,
+    get_monitor_work_area_for_point, get_primary_work_area, is_fullscreen_app_active,
+};
+use crate::models::AppSnapshot;
+use crate::providers::{spawn_poller, SharedPollerState};
+use crate::renderer::{compute_layout, compute_pill_width_dp, LayoutGeometry, PillRenderer, PILL_HEIGHT_DP};
+use crate::tray::{
+    show_context_menu, TrayIcon, CMD_DOCK_FREE, CMD_DOCK_LEFT, CMD_DOCK_RIGHT, CMD_EXIT,
+    CMD_HIDDEN_FALLBACK, CMD_HIDDEN_FOLLOW, CMD_REFRESH_NOW, CMD_TOGGLE_ANTIGRAVITY,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_CLAUDE, CMD_TOGGLE_CODEX, CMD_TOGGLE_FULLSCREEN,
+    WM_TRAY_ICON,
+};
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
+};
+
+const OVERLAY_CLASS: &str = "AiQuotaPill.OverlayWindow";
+const WM_QUOTA_UPDATED: u32 = WM_APP + 201;
+const TIMER_TICK_ID: usize = 1;
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct AppState {
+    hwnd: HWND,
+    cfg: AppConfig,
+    shared: Arc<SharedPollerState>,
+    snapshot: AppSnapshot,
+    renderer: PillRenderer,
+    pill_backdrop: AcrylicBackdrop,
+    card_backdrop: AcrylicBackdrop,
+    tray: TrayIcon,
+
+    // Smooth animated anchor position of the collapsed pill (top-left in physical screen px)
+    cur_pill_x: f32,
+    cur_pill_y: f32,
+    pos_initialized: bool,
+    collapsed_island_ref_h: i32,
+
+    // Hover / expand animation state
+    expand_t: f32,
+    hover_raw: bool,
+    hover_enter_at: Option<Instant>,
+    hover_leave_at: Option<Instant>,
+    want_expanded: bool,
+
+    // Drag state
+    dragging: bool,
+    drag_moved: bool,
+    drag_start_cursor: POINT,
+    drag_start_pill: POINT,
+
+    // Visibility & timer pacing
+    visible: bool,
+    fullscreen_hidden: bool,
+    last_fullscreen_check: Instant,
+    last_frame_time: Instant,
+    timer_ms: u32,
+    dirty: bool,
+    last_geom: Option<LayoutGeometry>,
+    last_win_x: i32,
+    last_win_y: i32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+impl AppState {
+    fn set_timer_rate(&mut self, ms: u32) {
+        if self.timer_ms != ms {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TICK_ID);
+                let _ = SetTimer(self.hwnd, TIMER_TICK_ID, ms, None);
+            }
+            self.timer_ms = ms;
+        }
+    }
+
+    fn hide_all(&mut self) {
+        if self.visible {
+            self.pill_backdrop.hide();
+            self.card_backdrop.hide();
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+            self.expand_t = 0.0;
+            self.want_expanded = false;
+            self.hover_raw = false;
+        }
+    }
+
+    fn update_tray_tooltip(&self) {
+        let vis = self.snapshot.visible_providers();
+        if vis.is_empty() {
+            self.tray
+                .update_tooltip("AI Quota Pill · 当前无运行中的 AI 工具");
+        } else {
+            let parts: Vec<String> = vis
+                .iter()
+                .map(|p| format!("{} {}", p.kind.display_name(), p.pill_display_text()))
+                .collect();
+            self.tray
+                .update_tooltip(&format!("AI Quota Pill · {}", parts.join(" | ")));
+        }
+    }
+
+    fn default_top_position(&self, pill_w_px: i32, _pill_h_px: i32, scale: f32) -> (i32, i32) {
+        let work = get_primary_work_area();
+        let center_x = (work.left + work.right) / 2;
+        let x = center_x + (140.0 * scale).round() as i32;
+        let y = work.top + (10.0 * scale).round() as i32;
+        clamp_to_virtual_screen(x, y, pill_w_px, (PILL_HEIGHT_DP * scale).round() as i32)
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame_time)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_frame_time = now;
+
+        // 1. Hide completely when no enabled AI client is running
+        if self.snapshot.visible_providers().is_empty() {
+            self.hide_all();
+            self.set_timer_rate(400);
+            return;
+        }
+
+        // 2. Periodic fullscreen detection (every 350ms)
+        if self.cfg.hide_on_fullscreen {
+            if now.duration_since(self.last_fullscreen_check).as_millis() >= 350 {
+                let own = [
+                    self.hwnd,
+                    self.pill_backdrop.hwnd(),
+                    self.card_backdrop.hwnd(),
+                ];
+                self.fullscreen_hidden = is_fullscreen_app_active(&own);
+                self.last_fullscreen_check = now;
+            }
+            if self.fullscreen_hidden {
+                self.hide_all();
+                self.set_timer_rate(350);
+                return;
+            }
+        } else {
+            self.fullscreen_hidden = false;
+        }
+
+        // 3. Resolve target pill position & monitor DPI
+        let probe_x = if self.pos_initialized {
+            self.cur_pill_x.round() as i32
+        } else {
+            self.cfg.free_x.unwrap_or(960)
+        };
+        let probe_y = if self.pos_initialized {
+            self.cur_pill_y.round() as i32
+        } else {
+            self.cfg.free_y.unwrap_or(10)
+        };
+        let mut scale = get_dpi_scale_for_point(probe_x, probe_y);
+        let pill_w_dp = compute_pill_width_dp(&self.snapshot);
+        let mut pill_w_px = (pill_w_dp * scale).round() as i32;
+        let mut pill_h_px = (PILL_HEIGHT_DP * scale).round() as i32;
+
+        let mut target_x: i32;
+        let mut target_y: i32;
+        let mut tracking_island = false;
+
+        if self.dragging {
+            target_x = self.cur_pill_x.round() as i32;
+            target_y = self.cur_pill_y.round() as i32;
+        } else {
+            match self.cfg.dock_mode {
+                DockMode::Free => {
+                    let (fx, fy) = match (self.cfg.free_x, self.cfg.free_y) {
+                        (Some(x), Some(y)) => clamp_to_virtual_screen(x, y, pill_w_px, pill_h_px),
+                        _ => self.default_top_position(pill_w_px, pill_h_px, scale),
+                    };
+                    target_x = fx;
+                    target_y = fy;
+                }
+                DockMode::IslandLeft | DockMode::IslandRight => {
+                    if let Some(island) = find_dynamic_island() {
+                        tracking_island = true;
+                        let irc = island.rect;
+                        let island_cx = (irc.left + irc.right) / 2;
+                        let island_top = irc.top;
+                        scale = get_dpi_scale_for_point(island_cx, island_top);
+                        pill_w_px = (pill_w_dp * scale).round() as i32;
+                        pill_h_px = (PILL_HEIGHT_DP * scale).round() as i32;
+
+                        let island_h = irc.bottom - irc.top;
+                        // Remember collapsed island height (~32..56px) so when the island expands downwards,
+                        // our quota pill stays vertically aligned with the top bar instead of dropping down.
+                        if island_h > 16 && island_h <= (62.0 * scale).round() as i32 {
+                            self.collapsed_island_ref_h = island_h;
+                        }
+                        let ref_h = if self.collapsed_island_ref_h > 0 {
+                            self.collapsed_island_ref_h.min(island_h)
+                        } else {
+                            island_h.min((44.0 * scale).round() as i32)
+                        };
+
+                        let gap = (self.cfg.dock_gap_px.max(2) as f32 * scale).round() as i32;
+                        target_x = if self.cfg.dock_mode == DockMode::IslandLeft {
+                            irc.left - gap - pill_w_px
+                        } else {
+                            irc.right + gap
+                        };
+                        target_y = irc.top + (ref_h - pill_h_px) / 2;
+
+                        let work = get_monitor_work_area_for_point(island_cx, island_top);
+                        target_x = target_x.clamp(work.left + 4, (work.right - pill_w_px - 4).max(work.left));
+                        target_y = target_y.clamp(work.top + 2, (work.bottom - pill_h_px - 4).max(work.top));
+                    } else {
+                        match self.cfg.island_hidden_behavior {
+                            IslandHiddenBehavior::FollowHide => {
+                                self.hide_all();
+                                self.set_timer_rate(120);
+                                return;
+                            }
+                            IslandHiddenBehavior::FallbackTop => {
+                                let (fx, fy) = match (self.cfg.free_x, self.cfg.free_y) {
+                                    (Some(x), Some(y)) => {
+                                        clamp_to_virtual_screen(x, y, pill_w_px, pill_h_px)
+                                    }
+                                    _ => self.default_top_position(pill_w_px, pill_h_px, scale),
+                                };
+                                target_x = fx;
+                                target_y = fy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Smooth exponential interpolation for buttery high-refresh-rate docking avoidance
+        let mut animating_pos = false;
+        if !self.pos_initialized || self.dragging {
+            self.cur_pill_x = target_x as f32;
+            self.cur_pill_y = target_y as f32;
+            self.pos_initialized = true;
+            self.dirty = true;
+        } else {
+            let dx = target_x as f32 - self.cur_pill_x;
+            let dy = target_y as f32 - self.cur_pill_y;
+            if dx.abs() > 0.35 || dy.abs() > 0.35 {
+                let alpha = 1.0 - (-dt * 24.0).exp();
+                self.cur_pill_x += dx * alpha;
+                self.cur_pill_y += dy * alpha;
+                animating_pos = true;
+                self.dirty = true;
+            } else if (self.cur_pill_x - target_x as f32).abs() > 0.01
+                || (self.cur_pill_y - target_y as f32).abs() > 0.01
+            {
+                self.cur_pill_x = target_x as f32;
+                self.cur_pill_y = target_y as f32;
+                self.dirty = true;
+            }
+        }
+
+        // 5. Hover hit-test via global cursor position (keeps hover alive across the 6px pill->card gap)
+        let mut cursor = POINT::default();
+        let cursor_ok = unsafe { GetCursorPos(&mut cursor).is_ok() };
+        let inside = if !self.dragging && cursor_ok && self.visible {
+            if let Some(ref g) = self.last_geom {
+                let lx = cursor.x - self.last_win_x;
+                let ly = cursor.y - self.last_win_y;
+                let in_pill = lx >= g.pill_local_px.left - 2
+                    && lx <= g.pill_local_px.right + 2
+                    && ly >= g.pill_local_px.top - 2
+                    && ly <= g.pill_local_px.bottom + 8;
+                let in_card = self.expand_t > 0.05
+                    && lx >= g.card_local_px.left - 2
+                    && lx <= g.card_local_px.right + 2
+                    && ly >= g.pill_local_px.bottom - 2
+                    && ly <= g.card_local_px.bottom + 4;
+                in_pill || in_card
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if inside != self.hover_raw {
+            self.hover_raw = inside;
+            self.dirty = true;
+            if inside {
+                self.hover_enter_at = Some(now);
+                self.hover_leave_at = None;
+            } else {
+                self.hover_leave_at = Some(now);
+                self.hover_enter_at = None;
+            }
+        }
+
+        if self.dragging {
+            self.want_expanded = false;
+        } else if self.hover_raw {
+            if let Some(t0) = self.hover_enter_at {
+                if now.duration_since(t0).as_millis() >= 85 {
+                    self.want_expanded = true;
+                }
+            }
+        } else if let Some(t0) = self.hover_leave_at {
+            if now.duration_since(t0).as_millis() >= 220 {
+                self.want_expanded = false;
+            }
+        }
+
+        // Smooth expand/collapse animation (cubic-like exponential ease)
+        let target_expand = if self.want_expanded { 1.0 } else { 0.0 };
+        let mut animating_expand = false;
+        let ediff = target_expand - self.expand_t;
+        if ediff.abs() > 0.005 {
+            let speed = if self.want_expanded { 18.0 } else { 22.0 };
+            self.expand_t += ediff * (1.0 - (-dt * speed).exp());
+            animating_expand = true;
+            self.dirty = true;
+        } else if (self.expand_t - target_expand).abs() > 0.0001 {
+            self.expand_t = target_expand;
+            self.dirty = true;
+        }
+
+        // 6. Decide whether expanded card aligns to left or right edge of pill so it never clips off-screen
+        let pill_x_px = self.cur_pill_x.round() as i32;
+        let pill_y_px = self.cur_pill_y.round() as i32;
+        let work = get_monitor_work_area_for_point(pill_x_px + pill_w_px / 2, pill_y_px);
+        let card_w_px = (crate::renderer::CARD_WIDTH_DP * scale).round() as i32;
+        let align_right = (pill_x_px + card_w_px) > (work.right - 8);
+
+        let geom = compute_layout(&self.snapshot, scale, self.expand_t, align_right);
+        let win_x = pill_x_px - geom.pill_local_px.left;
+        let win_y = pill_y_px - geom.pill_local_px.top;
+
+        let need_render = self.dirty
+            || !self.visible
+            || win_x != self.last_win_x
+            || win_y != self.last_win_y
+            || self
+                .last_geom
+                .map(|g| g.total_w_px != geom.total_w_px || g.total_h_px != geom.total_h_px)
+                .unwrap_or(true);
+
+        if need_render {
+            if !self.visible {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        win_x,
+                        win_y,
+                        geom.total_w_px,
+                        geom.total_h_px,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                self.visible = true;
+            }
+
+            let _ = self.renderer.render_to_layered_window(
+                self.hwnd,
+                win_x,
+                win_y,
+                &geom,
+                &self.snapshot,
+                self.cfg.dock_mode,
+                self.expand_t,
+                self.hover_raw || self.expand_t > 0.05,
+            );
+
+            // Ensure overlay stays topmost, then place Acrylic backdrops directly behind it
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+
+            self.pill_backdrop.sync_behind(
+                self.hwnd,
+                win_x + geom.pill_local_px.left,
+                win_y + geom.pill_local_px.top,
+                geom.pill_local_px.right - geom.pill_local_px.left,
+                geom.pill_local_px.bottom - geom.pill_local_px.top,
+                geom.pill_radius_px,
+            );
+
+            if self.expand_t > 0.03 && geom.card_local_px.bottom > geom.card_local_px.top + 4 {
+                self.card_backdrop.sync_behind(
+                    self.hwnd,
+                    win_x + geom.card_local_px.left,
+                    win_y + geom.card_local_px.top,
+                    geom.card_local_px.right - geom.card_local_px.left,
+                    geom.card_local_px.bottom - geom.card_local_px.top,
+                    geom.card_radius_px,
+                );
+            } else {
+                self.card_backdrop.hide();
+            }
+
+            self.last_geom = Some(geom);
+            self.last_win_x = win_x;
+            self.last_win_y = win_y;
+            self.dirty = false;
+        }
+
+        // 7. Adaptive timer pacing for near-zero idle CPU & 120Hz smooth animation
+        let hover_pending = self.hover_enter_at.is_some() || self.hover_leave_at.is_some();
+        let next_ms = if animating_pos || animating_expand || self.dragging {
+            8 // ~120Hz high-refresh smooth motion
+        } else if self.hover_raw || hover_pending {
+            24
+        } else if tracking_island {
+            33 // ~30Hz ultra-light island width tracking
+        } else if self.cfg.dock_mode != DockMode::Free {
+            120
+        } else {
+            160
+        };
+        self.set_timer_rate(next_ms);
+    }
+
+    fn handle_command(&mut self, cmd: usize) -> bool {
+        let mut cfg_changed = false;
+        match cmd {
+            CMD_DOCK_FREE => {
+                self.cfg.dock_mode = DockMode::Free;
+                if self.pos_initialized {
+                    self.cfg.free_x = Some(self.cur_pill_x.round() as i32);
+                    self.cfg.free_y = Some(self.cur_pill_y.round() as i32);
+                }
+                cfg_changed = true;
+            }
+            CMD_DOCK_LEFT => {
+                self.cfg.dock_mode = DockMode::IslandLeft;
+                cfg_changed = true;
+            }
+            CMD_DOCK_RIGHT => {
+                self.cfg.dock_mode = DockMode::IslandRight;
+                cfg_changed = true;
+            }
+            CMD_HIDDEN_FALLBACK => {
+                self.cfg.island_hidden_behavior = IslandHiddenBehavior::FallbackTop;
+                cfg_changed = true;
+            }
+            CMD_HIDDEN_FOLLOW => {
+                self.cfg.island_hidden_behavior = IslandHiddenBehavior::FollowHide;
+                cfg_changed = true;
+            }
+            CMD_TOGGLE_CODEX => {
+                self.cfg.enable_codex = !self.cfg.enable_codex;
+                cfg_changed = true;
+            }
+            CMD_TOGGLE_ANTIGRAVITY => {
+                self.cfg.enable_antigravity = !self.cfg.enable_antigravity;
+                cfg_changed = true;
+            }
+            CMD_TOGGLE_CLAUDE => {
+                self.cfg.enable_claude = !self.cfg.enable_claude;
+                cfg_changed = true;
+            }
+            CMD_TOGGLE_FULLSCREEN => {
+                self.cfg.hide_on_fullscreen = !self.cfg.hide_on_fullscreen;
+                cfg_changed = true;
+            }
+            CMD_TOGGLE_AUTOSTART => {
+                let currently = is_autostart_enabled();
+                let _ = set_autostart(!currently);
+            }
+            CMD_REFRESH_NOW => {
+                self.shared.trigger_refresh();
+            }
+            CMD_EXIT => {
+                self.shared.stop.store(true, Ordering::SeqCst);
+                return true;
+            }
+            _ => {}
+        }
+
+        if cfg_changed {
+            let _ = self.cfg.save();
+            self.shared.update_config(self.cfg.clone());
+            self.dirty = true;
+            self.tick();
+        }
+        false
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        app.tick();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_QUOTA_UPDATED => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        app.snapshot = app.shared.latest_snapshot();
+                        app.update_tray_tooltip();
+                        app.dirty = true;
+                        app.tick();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        app.dragging = true;
+                        app.drag_moved = false;
+                        app.want_expanded = false;
+                        app.drag_start_cursor = pt;
+                        app.drag_start_pill = POINT {
+                            x: app.cur_pill_x.round() as i32,
+                            y: app.cur_pill_y.round() as i32,
+                        };
+                        SetCapture(hwnd);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        if app.dragging {
+                            let mut pt = POINT::default();
+                            if GetCursorPos(&mut pt).is_ok() {
+                                let dx = pt.x - app.drag_start_cursor.x;
+                                let dy = pt.y - app.drag_start_cursor.y;
+                                if dx.abs() > 5 || dy.abs() > 5 {
+                                    app.drag_moved = true;
+                                    if app.cfg.dock_mode != DockMode::Free {
+                                        app.cfg.dock_mode = DockMode::Free;
+                                    }
+                                }
+                                if app.drag_moved {
+                                    let w = app
+                                        .last_geom
+                                        .map(|g| g.pill_local_px.right - g.pill_local_px.left)
+                                        .unwrap_or(140);
+                                    let h = app
+                                        .last_geom
+                                        .map(|g| g.pill_local_px.bottom - g.pill_local_px.top)
+                                        .unwrap_or(36);
+                                    let (nx, ny) = clamp_to_virtual_screen(
+                                        app.drag_start_pill.x + dx,
+                                        app.drag_start_pill.y + dy,
+                                        w,
+                                        h,
+                                    );
+                                    app.cur_pill_x = nx as f32;
+                                    app.cur_pill_y = ny as f32;
+                                    app.dirty = true;
+                                    app.tick();
+                                }
+                            }
+                        } else if !app.hover_raw {
+                            app.tick();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let mut should_release = false;
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        if app.dragging {
+                            should_release = true;
+                            app.dragging = false;
+                            if app.drag_moved {
+                                app.cfg.free_x = Some(app.cur_pill_x.round() as i32);
+                                app.cfg.free_y = Some(app.cur_pill_y.round() as i32);
+                                let _ = app.cfg.save();
+                            }
+                            app.dirty = true;
+                            app.tick();
+                        }
+                    }
+                }
+            });
+            if should_release {
+                let _ = ReleaseCapture();
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let cfg_copy = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|a| a.cfg.clone()))
+            });
+            if let Some(cfg) = cfg_copy {
+                show_context_menu(hwnd, &cfg);
+            }
+            return LRESULT(0);
+        }
+        WM_TRAY_ICON => {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+                let cfg_copy = APP.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|a| a.cfg.clone()))
+                });
+                if let Some(cfg) = cfg_copy {
+                    show_context_menu(hwnd, &cfg);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let cmd = (wparam.0 & 0xFFFF) as usize;
+            let should_destroy = APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut app) = *guard {
+                        return app.handle_command(cmd);
+                    }
+                }
+                false
+            });
+            if should_destroy {
+                let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_TICK_ID);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
+            });
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn run_gui(smoke_test_ms: Option<u64>) -> Result<(), String> {
+    unsafe {
+        let hinst =
+            GetModuleHandleW(PCWSTR::null()).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let cls_w = to_wide_null(OVERLAY_CLASS);
+        let title_w = to_wide_null("AI Quota Pill");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(cls_w.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            PCWSTR(cls_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            16,
+            16,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(overlay): {e}"))?;
+
+        let cfg = AppConfig::load();
+        let shared = SharedPollerState::new(cfg.clone());
+        let renderer = PillRenderer::new()?;
+        let pill_backdrop = AcrylicBackdrop::create()?;
+        let card_backdrop = AcrylicBackdrop::create()?;
+        let tray = TrayIcon::new(hwnd);
+
+        let initial_snap = shared.latest_snapshot();
+        let state = AppState {
+            hwnd,
+            cfg,
+            shared: shared.clone(),
+            snapshot: initial_snap,
+            renderer,
+            pill_backdrop,
+            card_backdrop,
+            tray,
+            cur_pill_x: 0.0,
+            cur_pill_y: 0.0,
+            pos_initialized: false,
+            collapsed_island_ref_h: 0,
+            expand_t: 0.0,
+            hover_raw: false,
+            hover_enter_at: None,
+            hover_leave_at: None,
+            want_expanded: false,
+            dragging: false,
+            drag_moved: false,
+            drag_start_cursor: POINT::default(),
+            drag_start_pill: POINT::default(),
+            visible: false,
+            fullscreen_hidden: false,
+            last_fullscreen_check: Instant::now(),
+            last_frame_time: Instant::now(),
+            timer_ms: 0,
+            dirty: true,
+            last_geom: None,
+            last_win_x: 0,
+            last_win_y: 0,
+        };
+
+        APP.with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+
+        let hwnd_raw = hwnd.0 as isize;
+        let poller = spawn_poller(shared.clone(), move || {
+            let h = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let _ = PostMessageW(h, WM_QUOTA_UPDATED, WPARAM(0), LPARAM(0));
+        });
+
+        APP.with(|cell| {
+            if let Some(ref mut app) = *cell.borrow_mut() {
+                app.set_timer_rate(33);
+                app.tick();
+            }
+        });
+
+        // Optional automated smoke test exit timer
+        if let Some(ms) = smoke_test_ms {
+            let shared_stop = shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                shared_stop.stop.store(true, Ordering::SeqCst);
+                let h = HWND(hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(h, WM_COMMAND, WPARAM(CMD_EXIT), LPARAM(0));
+            });
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        shared.stop.store(true, Ordering::SeqCst);
+        let _ = poller.join();
+        Ok(())
+    }
+}
